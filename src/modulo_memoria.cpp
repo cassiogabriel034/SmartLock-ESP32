@@ -89,7 +89,6 @@ int memoria_configurar(const ConfigSistema *config) {
     return 1; // Sucesso
 }
 
-
 // FUNÇÃO: memoria_add_rmv_tag
 // Comportamento Toggle: adiciona a TAG se não existir, remove se já existir.
 // Exige validação prévia da TAG Master (administradora) do sistema.
@@ -174,7 +173,6 @@ int memoria_consulta_tag(const TagNfc *tag) {
     return (indice >= 0) ? 1 : 0;
 }
 
-
 // FUNÇÃO: memoria_alterar_config
 // Atualiza os parâmetros de rede e API mantendo a TAG Master e o vetor intactos.
 
@@ -203,7 +201,6 @@ int memoria_alterar_config(const ConfigSistema *novaConfig) {
     return 1; // Sucesso
 }
 
-
 // FUNÇÃO: memoria_obter_config
 // Retorna acesso somente-leitura à configuração armazenada em RAM.
 
@@ -211,7 +208,6 @@ const ConfigSistema* memoria_obter_config(void) {
     if (!moduloInicializado) return NULL;
     return &configLocal;
 }
-
 
 // FUNÇÃO: memoria_obter_quantidade_tags
 // Retorna o número de TAGs atualmente registradas no vetor.

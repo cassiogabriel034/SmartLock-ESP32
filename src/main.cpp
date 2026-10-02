@@ -186,6 +186,10 @@ void loop() {
                 copiarTag(&cfgS.tagMaster, &tagLida);
                 memoria_configurar(&cfgS); // Grava a estrutura de configuração na memória
 
+                // Inicializa a conexão Wi-Fi utilizando as credenciais recém-configuradas
+                atualizarStatusTela("Conectando\nWi-Fi...", FONTE_PADRAO);
+                wifi_conectar(&cfgS.wifi);
+
                 atualizarStatusTela("Admin\nSalvo!", FONTE_PADRAO);
                 delay(1500);
                 atualizarStatusTela("Padrao\nAprox. TAG", FONTE_PADRAO);

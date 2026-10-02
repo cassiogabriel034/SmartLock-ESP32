@@ -8,7 +8,7 @@
 typedef struct {
     char ssid[32];
     char password[64];
-    char ipEstatico[16]; // Ex: "192.168.1.184"
+    char hostname[32]; // Nome de identificação do dispositivo na rede (Ex: "armario-esp32")
 } WifiConfig;
 
 // Estrutura para as credenciais do Dashboard

@@ -1,8 +1,8 @@
 // ============================================================================
 // MÓDULO WI-FI - CABEÇALHO (HEADER)
 // ============================================================================
-// Interface pública responsável pela gestão da conexão sem fio da SmartLock.
-// Suporta a técnica de IP estático com descoberta automática de rotas do roteador.
+// Interface pública responsável pela gestão da conexão sem fio via DHCP
+// com suporte a Hostname personalizado.
 
 #ifndef MODULO_WIFI_H
 #define MODULO_WIFI_H
@@ -10,15 +10,15 @@
 #include "config_structs.h"
 
 /**
- * @brief Conecta à rede Wi-Fi local obtendo Gateway, Subnet e DNS via DHCP e forçando o IP Fixo.
- * @param config Ponteiro para a estrutura WifiConfig com SSID, Senha e IP Estático desejado[cite: 20].
- * @return 1 em caso de sucesso na conexão com IP Fixo, 0 em caso de erro de parâmetros ou falha de rede[cite: 20].
+ * @brief Conecta à rede Wi-Fi via DHCP definindo o Hostname personalizado.
+ * @param config Ponteiro para a estrutura WifiConfig com SSID, Senha e Hostname.
+ * @return 1 em caso de sucesso na conexão, 0 em caso de erro ou timeout.
  */
-int wifi_conectar_ip_fixo(const WifiConfig *config);
+int wifi_conectar(const WifiConfig *config);
 
 /**
  * @brief Verifica de forma não-bloqueante se a conexão Wi-Fi está ativa.
- * @return true se o ESP32 estiver conectado à rede (WL_CONNECTED), false caso contrário[cite: 20].
+ * @return true se o ESP32 estiver conectado à rede (WL_CONNECTED), false caso contrário.
  */
 bool wifi_esta_conectado(void);
 
