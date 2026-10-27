@@ -8,7 +8,8 @@ Firmware em C++ (Arduino/ESP32) para o controle e automação de um armário int
 
 Este firmware faz parte de um ecossistema completo e depende do backend em FastAPI para sincronização remota, filas de comandos e gerenciamento via Web Dashboard:
 
-👉 **[SmartLocker-API Backend & Dashboard](https://github.com/lucasmmalheiros/SmartLocker-API)**
+👉 **[SmartLocker-API Backend](https://github.com/lucasmmalheiros/SmartLocker-API)**
+
 👉 **[SmartLocker Dashboard](https://github.com/RodiNeves12/SmartLocker-Dashboard)**
 
 ---
