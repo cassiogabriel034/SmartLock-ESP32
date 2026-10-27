@@ -19,8 +19,10 @@ void inicializarDisplay() {
     
     display.clearDisplay();
     display.setTextColor(SSD1306_WHITE);
+
     // Gira a orientação da tela em 180° (Corrige a exibição de cabeça para baixo)
-    display.setRotation(2);
+    display.setRotation(0);
+
     display.display();
 }
 

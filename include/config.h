@@ -1,52 +1,72 @@
 /*
- * Arquivo: config.h
- * Projeto: SmartLock-ESP32-Ligacoes-Eletricas
- * 
- * Guarda de Inclusão (#ifndef / #define / #endif)
- * Impede que este arquivo de cabeçalho seja incluído múltiplas vezes na mesma
- * unidade de compilação, evitando erros de redefinição de símbolos pela toolchain.
+ * ============================================================================
+ * Projeto: SmartLock ESP32 - Trava Eletrônica Inteligente
+ * Arquivo: include/config.h
+ * Descrição: Arquivo de configuração centralizada de pinagem, parâmetros de 
+ *            hardware, constantes de temporização e códigos de retorno do sistema.
+ * ============================================================================
  */
+
 #ifndef CONFIG_H
 #define CONFIG_H
 
 #include <stdint.h>
 
 /*
+ * ----------------------------------------------------------------------------
  * Mapeamento da Interface I2C (Display OLED SSD1306)
+ * ----------------------------------------------------------------------------
  */
-#define PINO_OLED_SDA   16    // GPIO21 -> Linha de Dados (SDA)
-#define PINO_OLED_SCL   17    // GPIO22 -> Linha de Clock (SCL)
-#define ENDERECO_OLED   0x3C  // Endereço I2C padrão do display
+#define PINO_OLED_SDA   16    // Linha de Dados I2C (SDA)
+#define PINO_OLED_SCL   17    // Linha de Clock I2C (SCL)
+#define ENDERECO_OLED   0x3C  // Endereço I2C padrão do display SSD1306
 #define LARGURA_TELA    128   // Largura da tela em pixels
 #define ALTURA_TELA     64    // Altura da tela em pixels
 
 /*
- * Mapeamento da Interface SPI (Leitor RFID MFRC522)
+ * ----------------------------------------------------------------------------
+ * Mapeamento da Interface SPI (Leitor RFID/NFC MFRC522)
+ * ----------------------------------------------------------------------------
  */
-#define PINO_RFID_SDA   26     // GPIO05 -> Slave Select (SS / CS)
-#define PINO_RFID_SCK   27    // GPIO18 -> Serial Clock (SCK)
-#define PINO_RFID_MOSI  14    // GPIO23 -> Master Out Slave In (MOSI)
-#define PINO_RFID_MISO  12    // GPIO19 -> Master In Slave Out (MISO)
-#define PINO_RFID_RST   13    // GPIO27 -> Reset lógico por hardware (RST)
+#define PINO_RFID_SDA   26    // Slave Select (SS / CS) do módulo MFRC522
+#define PINO_RFID_SCK   27    // Serial Clock (SCK)
+#define PINO_RFID_MOSI  14    // Master Out Slave In (MOSI)
+#define PINO_RFID_MISO  12    // Master In Slave Out (MISO)
+#define PINO_RFID_RST   13    // Reset lógico por hardware (RST)
 
 /*
- * Mapeamento de Atuadores
+ * ----------------------------------------------------------------------------
+ * Mapeamento de Atuadores (Relé da Trava Solenoide)
+ * ----------------------------------------------------------------------------
  */
-#define PINO_RELE_TRAVA 5    // GPIO17 -> Comando do Módulo Relé (Trava Solenoide / LED)
+#define PINO_RELE_TRAVA 5     // Comando do Módulo Relé (Atua em nível lógico LOW)
 
 /*
+ * ----------------------------------------------------------------------------
  * Mapeamento de Sensores e Botões (Entradas Digitais)
+ * Configurado conforme o diagrama de conexões do simulador Wokwi
+ * ----------------------------------------------------------------------------
  */
-#define PINO_FIM_DE_CURSO   25   // GPIO04 -> Validador de Porta (Módulo YL-99 / Slide Switch)
-#define PINO_BOTAO_AZUL     18  // GPIO12 -> Botão Azul
-#define PINO_BOTAO_VERDE    15  // GPIO13 -> Botão Verde
-#define PINO_BOTAO_VERMELHO 4  // GPIO14 -> Botão Vermelho
+#define PINO_FIM_DE_CURSO   25  // Validador de Porta Fechada (Slide Switch)
+#define PINO_BOTAO_AZUL     18  // Botão 1 (Azul) -> Iniciar Setup / Confirmações
+#define PINO_BOTAO_VERDE    15  // Botão 2 (Verde/Branco) -> Gerenciar TAGs
+#define PINO_BOTAO_VERMELHO 4   // Botão 3 (Vermelho) -> Cancelar / Reset de Fábrica
 
 /*
- * Códigos de Retorno Padronizados (Programação Defensiva)
+ * ----------------------------------------------------------------------------
+ * Constantes de Temporização para Comunicação REST com a API Smart Locker
+ * ----------------------------------------------------------------------------
  */
-#define STATUS_SUCESSO         1  // Operação executada perfeitamente
-#define STATUS_FALHA         0  // Operação com falha
-#define STATUS_ERRO_PARAMETRO -1  // Argumento inválido ou fora dos limites
+#define INTERVALO_HEARTBEAT_MS 15000  // Intervalo para envio do estado/heartbeat (15s)
+#define INTERVALO_POLLING_MS   2000   // Intervalo de busca de comandos na fila (2s)
+
+/*
+ * ----------------------------------------------------------------------------
+ * Códigos de Retorno Padronizados (Programação Defensiva)
+ * ----------------------------------------------------------------------------
+ */
+#define STATUS_SUCESSO          1  // Operação executada com sucesso
+#define STATUS_FALHA          0  // Falha genérica na execução da operação
+#define STATUS_ERRO_PARAMETRO -1  // Parâmetro ou ponteiro inválido
 
 #endif // CONFIG_H
