@@ -62,6 +62,25 @@
 
 /*
  * ----------------------------------------------------------------------------
+ * Segurança da Trava Solenoide
+ * ----------------------------------------------------------------------------
+ */
+#define TEMPO_MAXIMO_TRAVA_ABERTA_MS 10000  // Tempo máximo com o relé acionado esperando a porta abrir (10s)
+
+/*
+ * ----------------------------------------------------------------------------
+ * Modos de Funcionamento (Offline / Semi-online / Online)
+ * ----------------------------------------------------------------------------
+ */
+#define MODO_OFFLINE      0  // Sem conexão Wi-Fi
+#define MODO_SEMI_ONLINE  1  // Wi-Fi conectado, mas a API não responde
+#define MODO_ONLINE       2  // Wi-Fi conectado e API respondendo
+
+#define INTERVALO_VERIFICACAO_API_MS 10000  // No Semi-online, intervalo entre consultas ao GET /health (10s)
+#define HTTP_TIMEOUT_MS              1500   // Tempo máximo de cada requisição HTTP (evita travar o armário)
+
+/*
+ * ----------------------------------------------------------------------------
  * Códigos de Retorno Padronizados (Programação Defensiva)
  * ----------------------------------------------------------------------------
  */

@@ -35,7 +35,7 @@ bool http_registrar_provisionamento(void);
  * @param estadoFsm C-string identificando o estado atual da FSM C++ (ex: "ESTADO_PADRAO").
  * @return true em caso de resposta HTTP 200 OK da API, false caso contrário.
  */
-bool http_enviar_estado_heartbeat(const char *estadoFsm);
+bool http_enviar_estado_heartbeat(const char *estadoFsm, bool receberComando);
 
 /**
  * @brief Consulta a fila de comandos pendentes na API (GET /esp32/lockers/{mac}/comandos).
@@ -94,5 +94,24 @@ bool http_sincronizar_exclusao_local_tag(const char *tagHex);
  * @return true se o desvinculamento for efetuado no servidor central.
  */
 bool http_enviar_reset_fabrica(void);
+
+/**
+ * @brief Consulta a rota de Diagnóstico & Saúde GET /health da API.
+ *        É a única requisição permitida no modo Semi-online.
+ * @return true se a API respondeu 200 OK.
+ */
+bool http_verificar_saude(void);
+
+/**
+ * @brief Habilita/desabilita as requisições HTTP (todas, exceto GET /health).
+ *        A Main habilita somente no modo Online.
+ */
+void http_definir_requisicoes_habilitadas(bool habilitadas);
+
+/**
+ * @brief Indica se a última requisição feita recebeu alguma resposta da API.
+ *        false = a API não respondeu (fora do ar, IP errado, timeout).
+ */
+bool http_api_esta_acessivel(void);
 
 #endif // MODULO_HTTP_H

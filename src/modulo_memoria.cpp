@@ -2,13 +2,25 @@
  * ============================================================================
  * Projeto: SmartLock ESP32 - Trava Eletrônica Inteligente
  * Arquivo: src/modulo_memoria.cpp
- * Descrição: Implementação do gerenciamento de memória RAM volátil. Controla o vetor
- *            de permissões físicas de acesso e os dados de autenticação com a API.
+ * Descrição: Gerenciamento da memória do sistema. Mantém o vetor de permissões e os
+ *            dados de autenticação em RAM e, quando habilitado, os persiste na
+ *            flash (NVS, via Preferences) para sobreviver a reinicializações.
  * ============================================================================
  */
 
 #include "modulo_memoria.h"
 #include <string.h>
+
+// ----------------------------------------------------------------------------
+// CONTROLE DE PERSISTÊNCIA EM MEMÓRIA FLASH (NVS)
+// ----------------------------------------------------------------------------
+// 0 = Desativado (opera 100% em RAM; volta ao estado de fábrica ao reiniciar)
+// 1 = Ativado    (salva e restaura configurações, TAGs e pendências na Flash)
+#define USAR_PERSISTENCIA_NVS 0
+
+#if USAR_PERSISTENCIA_NVS == 1
+#include <Preferences.h>
+#endif
 
 // ----------------------------------------------------------------------------
 // VARIÁVEIS ESTÁTICAS DE ESCOPO LOCAL (RAM Volátil)
@@ -25,6 +37,116 @@ static uint8_t quantidadeTags = 0;
 
 // Flag indicativa do estado de inicialização do módulo
 static bool moduloInicializado = false;
+
+// Fila de inclusões/exclusões de TAGs ainda não enviadas à API (modos Offline/Semi-online)
+typedef struct {
+    TagNfc tag;
+    uint8_t operacao; // PENDENCIA_INCLUSAO ou PENDENCIA_EXCLUSAO
+} PendenciaTag;
+
+static PendenciaTag filaPendencias[MAX_PENDENCIAS_TAGS];
+static uint8_t quantidadePendencias = 0;
+
+// ----------------------------------------------------------------------------
+// PERSISTÊNCIA NA FLASH (NVS)
+// ----------------------------------------------------------------------------
+
+#if USAR_PERSISTENCIA_NVS == 1
+// Namespace e chaves usadas na partição NVS
+#define NVS_NAMESPACE    "smartlock"
+#define NVS_CHAVE_CFG    "cfg"      // Blob com a struct ConfigSistema
+#define NVS_CHAVE_TAGS   "tags"     // Blob com o vetor de TAGs
+#define NVS_CHAVE_QTD    "qtd"      // Quantidade de TAGs válidas no vetor
+#define NVS_CHAVE_LAYOUT "layout"   // Assinatura do layout das structs gravadas
+#define NVS_CHAVE_PEND   "pend"     // Blob com a fila de pendências de sincronização
+#define NVS_CHAVE_NPEND  "npend"    // Quantidade de pendências válidas na fila
+
+// Assinatura do layout: se as structs mudarem de tamanho (nova versão do firmware),
+// os dados antigos são descartados em vez de serem lidos de forma corrompida.
+static const uint32_t ASSINATURA_LAYOUT =
+    ((uint32_t)sizeof(ConfigSistema) << 16) | ((uint32_t)sizeof(TagNfc) << 8) | MAX_TAGS_CADASTRADAS;
+
+static Preferences preferencias;
+#endif
+
+/**
+ * @brief Grava a configuração e o vetor de TAGs atuais na flash.
+ * @return true se todos os blocos foram gravados, ou false se desativado/erro.
+ */
+static bool salvarNaFlash(void) {
+#if USAR_PERSISTENCIA_NVS == 1
+    if (!preferencias.begin(NVS_NAMESPACE, false)) {
+        Serial.println(F("[MEMORIA] ERRO: Falha ao abrir a NVS para escrita."));
+        return false;
+    }
+    bool ok = true;
+    ok &= preferencias.putUInt(NVS_CHAVE_LAYOUT, ASSINATURA_LAYOUT) > 0;
+    ok &= preferencias.putBytes(NVS_CHAVE_CFG, &configLocal, sizeof(ConfigSistema)) == sizeof(ConfigSistema);
+    ok &= preferencias.putUChar(NVS_CHAVE_QTD, quantidadeTags) > 0;
+    ok &= preferencias.putBytes(NVS_CHAVE_TAGS, vetorTags, sizeof(vetorTags)) == sizeof(vetorTags);
+    ok &= preferencias.putUChar(NVS_CHAVE_NPEND, quantidadePendencias) > 0;
+    ok &= preferencias.putBytes(NVS_CHAVE_PEND, filaPendencias, sizeof(filaPendencias)) == sizeof(filaPendencias);
+    preferencias.end();
+    if (!ok) {
+        Serial.println(F("[MEMORIA] ERRO: Falha ao gravar dados na NVS."));
+    }
+    return ok;
+#else
+    // Persistência NVS desativada (USAR_PERSISTENCIA_NVS == 0): mantém dados apenas em RAM
+    return false;
+#endif
+}
+
+/**
+ * @brief Carrega configuração e TAGs da flash para a RAM, se existirem e forem compatíveis.
+ * @return true se dados válidos foram carregados, ou false se desativado/inexistente.
+ */
+static bool carregarDaFlash(void) {
+#if USAR_PERSISTENCIA_NVS == 1
+    if (!preferencias.begin(NVS_NAMESPACE, true)) {
+        return false; // Namespace ainda não existe (primeiro boot)
+    }
+    bool ok = false;
+    if (preferencias.getUInt(NVS_CHAVE_LAYOUT, 0) == ASSINATURA_LAYOUT &&
+        preferencias.getBytesLength(NVS_CHAVE_CFG) == sizeof(ConfigSistema) &&
+        preferencias.getBytesLength(NVS_CHAVE_TAGS) == sizeof(vetorTags)) {
+        uint8_t qtd = preferencias.getUChar(NVS_CHAVE_QTD, 0);
+        if (qtd <= MAX_TAGS_CADASTRADAS) {
+            preferencias.getBytes(NVS_CHAVE_CFG, &configLocal, sizeof(ConfigSistema));
+            preferencias.getBytes(NVS_CHAVE_TAGS, vetorTags, sizeof(vetorTags));
+            quantidadeTags = qtd;
+            ok = true;
+
+            // A fila de pendências é opcional: se não existir (ou tiver outro formato), começa vazia
+            uint8_t npend = preferencias.getUChar(NVS_CHAVE_NPEND, 0);
+            if (npend <= MAX_PENDENCIAS_TAGS &&
+                preferencias.getBytesLength(NVS_CHAVE_PEND) == sizeof(filaPendencias)) {
+                preferencias.getBytes(NVS_CHAVE_PEND, filaPendencias, sizeof(filaPendencias));
+                quantidadePendencias = npend;
+            }
+        }
+    }
+    preferencias.end();
+    return ok;
+#else
+    // Persistência NVS desativada (USAR_PERSISTENCIA_NVS == 0): força início limpo em RAM
+    return false;
+#endif
+}
+
+/**
+ * @brief Apaga todos os dados do SmartLock da flash.
+ */
+static void limparFlash(void) {
+#if USAR_PERSISTENCIA_NVS == 1
+    if (preferencias.begin(NVS_NAMESPACE, false)) {
+        preferencias.clear();
+        preferencias.end();
+    }
+#else
+    // Persistência NVS desativada (USAR_PERSISTENCIA_NVS == 0): nada a limpar na Flash
+#endif
+}
 
 // ----------------------------------------------------------------------------
 // FUNÇÕES AUXILIARES INTERNAS (Privadas)
@@ -87,11 +209,31 @@ int memoria_inicializar(void) {
     memset(vetorTags, 0, sizeof(vetorTags));
     quantidadeTags = 0;
 
+    // Restaura da flash a configuração e as TAGs gravadas antes do último desligamento
+    if (carregarDaFlash()) {
+        Serial.print(F("[MEMORIA] Dados restaurados da flash. Configurado: "));
+        Serial.print(configLocal.configurado ? F("SIM") : F("NAO"));
+        Serial.print(F(" | TAGs: "));
+        Serial.print(quantidadeTags);
+        Serial.print(F(" | Pendências de sincronização: "));
+        Serial.println(quantidadePendencias);
+    } else {
+        // Nada gravado (ou NVS desativada/layout incompatível): começa do estado de fábrica
+        memset(&configLocal, 0, sizeof(ConfigSistema));
+        configLocal.configurado = false;
+        memset(vetorTags, 0, sizeof(vetorTags));
+        quantidadeTags = 0;
+        memset(filaPendencias, 0, sizeof(filaPendencias));
+        quantidadePendencias = 0;
+#if USAR_PERSISTENCIA_NVS == 1
+        Serial.println(F("[MEMORIA] Nenhum dado válido na flash. Iniciando como não configurado."));
+#else
+        Serial.println(F("[MEMORIA] Persistência NVS desativada (modo RAM). Iniciando como não configurado."));
+#endif
+    }
+
     // Define a flag global indicando que o módulo está pronto para uso
     moduloInicializado = true;
-
-    // Notifica no monitor serial o sucesso da inicialização em RAM
-    Serial.println(F("[MEMORIA] Módulo inicializado em RAM volátil com sucesso."));
     
     return 1;
 }
@@ -111,9 +253,10 @@ int memoria_configurar(const ConfigSistema *config) {
 
     // Seta a flag de configuração como verdadeira para liberar o uso normal do sistema
     configLocal.configurado = true;
+    salvarNaFlash();
 
     // Imprime log de confirmação da gravação dos parâmetros iniciais
-    Serial.println(F("[MEMORIA] Configuração inicial salva em RAM com sucesso."));
+    Serial.println(F("[MEMORIA] Configuração inicial salva com sucesso."));
     
     return 1;
 }
@@ -146,6 +289,7 @@ int memoria_add_rmv_tag(const TagNfc *tagAdmin, const TagNfc *novaTag) {
     if (indice >= 0) {
         // --- COMPORTAMENTO TOGGLE: REMOÇÃO (TAG já cadastrada) ---
         removerTagPorIndice((uint8_t)indice);
+        salvarNaFlash();
         
         Serial.print(F("[MEMORIA] Local: TAG removida. Total em RAM: "));
         Serial.println(quantidadeTags);
@@ -164,6 +308,7 @@ int memoria_add_rmv_tag(const TagNfc *tagAdmin, const TagNfc *novaTag) {
         
         // Incrementa o contador de TAGs ativas no sistema
         quantidadeTags++;
+        salvarNaFlash();
         
         Serial.print(F("[MEMORIA] Local: TAG adicionada. Total em RAM: "));
         Serial.println(quantidadeTags);
@@ -192,6 +337,7 @@ int memoria_adicionar_tag_direto(const TagNfc *novaTag) {
     
     // Atualiza a quantidade total de TAGs cadastradas
     quantidadeTags++;
+    salvarNaFlash();
     
     Serial.print(F("[MEMORIA] Remote: TAG sincronizada via API. Total em RAM: "));
     Serial.println(quantidadeTags);
@@ -213,6 +359,7 @@ int memoria_remover_tag_direto(const TagNfc *tagRemover) {
 
     // Remove a TAG deslocando os elementos à esquerda
     removerTagPorIndice((uint8_t)indice);
+    salvarNaFlash();
     
     Serial.print(F("[MEMORIA] Remote: TAG revogada via API. Total em RAM: "));
     Serial.println(quantidadeTags);
@@ -231,8 +378,11 @@ int memoria_reset_sistema(void) {
     // Limpa o vetor de TAGs e reseta o contador para estado inicial de fábrica
     memset(vetorTags, 0, sizeof(vetorTags));
     quantidadeTags = 0;
+    memset(filaPendencias, 0, sizeof(filaPendencias));
+    quantidadePendencias = 0;
+    limparFlash();
 
-    Serial.println(F("[MEMORIA] Reset de fábrica executado. RAM totalmente limpa."));
+    Serial.println(F("[MEMORIA] Reset de fábrica executado. Memória limpa."));
     
     return 1;
 }
@@ -265,8 +415,9 @@ int memoria_alterar_config(const ConfigSistema *novaConfig) {
     // Restaura a TAG Master original do backup e reassegura a flag de configurado
     copiarTag(&configLocal.tagMaster, &tagMasterBackup);
     configLocal.configurado = true;
+    salvarNaFlash();
 
-    Serial.println(F("[MEMORIA] Configurações operacionais atualizadas em RAM."));
+    Serial.println(F("[MEMORIA] Configurações operacionais atualizadas."));
     
     return 1;
 }
@@ -281,7 +432,9 @@ int memoria_salvar_token_esp32(const char *token) {
     // Assegura o caractere nulo terminador no final do buffer
     configLocal.tokenEsp32[sizeof(configLocal.tokenEsp32) - 1] = '\0';
 
-    Serial.println(F("[MEMORIA] Token Bearer do ESP32 registrado em RAM."));
+    salvarNaFlash();
+
+    Serial.println(F("[MEMORIA] Token Bearer do ESP32 registrado."));
     
     return 1;
 }
@@ -296,7 +449,9 @@ int memoria_salvar_mac(const char *mac) {
     // Força a terminação nula da string
     configLocal.macAddress[sizeof(configLocal.macAddress) - 1] = '\0';
 
-    Serial.println(F("[MEMORIA] Endereço MAC registrado em RAM."));
+    salvarNaFlash();
+
+    Serial.println(F("[MEMORIA] Endereço MAC registrado."));
     
     return 1;
 }
@@ -310,4 +465,72 @@ const ConfigSistema* memoria_obter_config(void) {
 uint8_t memoria_obter_quantidade_tags(void) {
     // Retorna o contador de TAGs cadastradas
     return quantidadeTags;
+}
+
+// ----------------------------------------------------------------------------
+// FILA DE SINCRONIZAÇÃO DE TAGS (modos Offline e Semi-online)
+// ----------------------------------------------------------------------------
+
+int memoria_pendencia_registrar(const TagNfc *tag, uint8_t operacao) {
+    if (!moduloInicializado || tag == NULL) return -1;
+    if (operacao != PENDENCIA_INCLUSAO && operacao != PENDENCIA_EXCLUSAO) return -1;
+
+    // Se a TAG já tem uma pendência, remove a entrada antiga antes de decidir
+    for (uint8_t i = 0; i < quantidadePendencias; i++) {
+        if (compararTags(&filaPendencias[i].tag, tag)) {
+            uint8_t operacaoAnterior = filaPendencias[i].operacao;
+
+            for (uint8_t j = i; j < quantidadePendencias - 1; j++) {
+                filaPendencias[j] = filaPendencias[j + 1];
+            }
+            quantidadePendencias--;
+            memset(&filaPendencias[quantidadePendencias], 0, sizeof(PendenciaTag));
+
+            // Se foi incluída e depois excluída offline, as operações se anulam
+            if (operacaoAnterior == PENDENCIA_INCLUSAO && operacao == PENDENCIA_EXCLUSAO) {
+                salvarNaFlash();
+                Serial.print(F("[MEMORIA] Pendência anulada (inclusão seguida de exclusão). Total: "));
+                Serial.println(quantidadePendencias);
+                return 1;
+            }
+            break;
+        }
+    }
+
+    if (quantidadePendencias >= MAX_PENDENCIAS_TAGS) {
+        Serial.println(F("[MEMORIA] ERRO: Fila de sincronização de TAGs cheia!"));
+        return -1;
+    }
+
+    copiarTag(&filaPendencias[quantidadePendencias].tag, tag);
+    filaPendencias[quantidadePendencias].operacao = operacao;
+    quantidadePendencias++;
+    salvarNaFlash();
+
+    Serial.print(F("[MEMORIA] Pendência de sincronização registrada. Total: "));
+    Serial.println(quantidadePendencias);
+    return 1;
+}
+
+uint8_t memoria_pendencia_quantidade(void) {
+    return quantidadePendencias;
+}
+
+bool memoria_pendencia_primeira(TagNfc *tagSaida, uint8_t *operacaoSaida) {
+    if (!moduloInicializado || quantidadePendencias == 0 || tagSaida == NULL || operacaoSaida == NULL) {
+        return false;
+    }
+    copiarTag(tagSaida, &filaPendencias[0].tag);
+    *operacaoSaida = filaPendencias[0].operacao;
+    return true;
+}
+
+void memoria_pendencia_remover_primeira(void) {
+    if (!moduloInicializado || quantidadePendencias == 0) return;
+    for (uint8_t i = 0; i < quantidadePendencias - 1; i++) {
+        filaPendencias[i] = filaPendencias[i + 1];
+    }
+    quantidadePendencias--;
+    memset(&filaPendencias[quantidadePendencias], 0, sizeof(PendenciaTag));
+    salvarNaFlash();
 }

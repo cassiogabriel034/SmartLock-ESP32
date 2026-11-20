@@ -1,0 +1,634 @@
+/*
+ * ============================================================================
+ * Projeto: SmartLock ESP32 - Trava Eletrônica Inteligente
+ * Arquivo: src/main.cpp
+ * Descrição: Arquivo principal do firmware. Gerencia a FSM com tratamento
+ *            misto (Timer Heartbeat 15s + Event-driven por mudança de estado/sensor)
+ *            para a rota POST /esp32/lockers/{mac}/estado.
+ * ============================================================================
+ */
+
+#include <Arduino.h>
+#include "config.h"
+#include "config_structs.h"
+#include "modulo_botoes.h"
+#include "modulo_display.h"
+#include "modulo_porta.h"
+#include "modulo_nfc.h"
+#include "modulo_memoria.h"
+#include "modulo_bluetooth.h"
+#include "modulo_wifi.h"
+#include "modulo_http.h"
+
+#define FONTE_PADRAO 2
+
+// ============================================================================
+// DEFINIÇÃO DA MÁQUINA DE ESTADOS FINITOS (FSM)
+// ============================================================================
+typedef enum {
+    ESTADO_PADRAO,                    // Roteador/Decisor Não-Bloqueante
+    ESTADO_PROCESSAR_ACESSO_LOCAL,    // Valida TAG presencial
+    ESTADO_TRAVA_ABERTA,              // Monitora porta/relé aberto
+    ESTADO_PROCESSAR_COMANDO_REMOTO,  // Executa comandos de TAG da API
+    ESTADO_LER_NOVA_TAG_REMOTO,       // Captura nova TAG para API (timeout 30s)
+    ESTADO_EXIBIR_MENSAGEM_TEMPORARIA,// Exibe mensagens curtas no OLED
+    ESTADO_GERENCIAR_TAG,             // Solicita TAG Admin presencial
+    ESTADO_AGUARDAR_NOVA_TAG,         // Menu Toggle presencial de TAGs
+    ESTADO_BLUETOOTH,                 // Modo de manutenção/setup via Terminal Serial/BT
+    ESTADO_SOLICITAR_TAG_ADMIN_BT,    // Registra Tag Master pós-setup
+    ESTADO_RESET_CONFIRMAR,           // Solicita TAG Admin para Reset
+    ESTADO_RESET                      // Confirmação final de Reset de Fábrica
+} EstadoSmartLock;
+
+// Instâncias para os botões físicos
+Botao btnBranco;   
+Botao btnVermelho; 
+Botao btnAzul;     
+
+EstadoSmartLock estadoAtual = ESTADO_PADRAO;
+EstadoSmartLock estadoAnteriorMensagem = ESTADO_PADRAO;
+
+TagNfc tagLida;      
+ConfigSistema cfgS;  
+
+int comandoIdRemoto = 0;              
+char tipoComandoRemoto[32] = {0};     
+char tagHexRemoto[32] = {0};          
+
+unsigned long tempoUltimoHeartbeatMs = 0;   
+unsigned long tempoUltimoPollingMs = 0;     
+unsigned long tempoInicioMensagemMs = 0;    
+unsigned long duracaoMensagemMs = 1500;      
+unsigned long tempoInicioLerNovaTagMs = 0;  
+
+// Variáveis para rastreamento de eventos e detecção de mudanças de estado/sensor
+EstadoSmartLock estadoAnteriorEnvio = ESTADO_PADRAO;
+bool ultimoEstadoPortaEnviado = true;
+bool ultimoEstadoTravaEnviado = false;
+bool primeiraExecucaoEnvio = true;
+
+// ============================================================================
+// FUNÇÕES AUXILIARES DE ESTADO E MAPEAMENTO
+// ============================================================================
+
+/**
+ * @brief Retorna o identificador textual do estado para envio no JSON para a API.
+ */
+const char* obterNomeEstado(EstadoSmartLock estado) {
+    switch (estado) {
+        case ESTADO_PADRAO:                     return "ESTADO_PADRAO";
+        case ESTADO_PROCESSAR_ACESSO_LOCAL:     return "ESTADO_PROCESSAR_ACESSO_LOCAL";
+        case ESTADO_TRAVA_ABERTA:               return "ESTADO_TRAVA_ABERTA";
+        case ESTADO_PROCESSAR_COMANDO_REMOTO:   return "ESTADO_PROCESSAR_COMANDO_REMOTO";
+        case ESTADO_LER_NOVA_TAG_REMOTO:        return "ESTADO_LER_NOVA_TAG_REMOTO";
+        case ESTADO_EXIBIR_MENSAGEM_TEMPORARIA: return "ESTADO_EXIBIR_MENSAGEM_TEMPORARIA";
+        case ESTADO_GERENCIAR_TAG:              return "ESTADO_GERENCIAR_TAG";
+        case ESTADO_AGUARDAR_NOVA_TAG:          return "ESTADO_AGUARDAR_NOVA_TAG";
+        case ESTADO_BLUETOOTH:                  return "ESTADO_BLUETOOTH";
+        case ESTADO_SOLICITAR_TAG_ADMIN_BT:     return "ESTADO_SOLICITAR_TAG_ADMIN_BT";
+        case ESTADO_RESET_CONFIRMAR:            return "ESTADO_RESET_CONFIRMAR";
+        case ESTADO_RESET:                      return "ESTADO_RESET";
+        default:                                return "ESTADO_PADRAO";
+    }
+}
+
+/**
+ * @brief Retorna se o estado atual permite que a Dashboard enfileire comandos remotos.
+ */
+bool obterPermissaoReceberComando(EstadoSmartLock estado) {
+    switch (estado) {
+        case ESTADO_PADRAO:
+        case ESTADO_TRAVA_ABERTA:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/**
+ * @brief Gerencia o disparo síncrono e por eventos do estado/heartbeat para a API.
+ * @param forcarHeartbeat Se verdadeiro, ignora verificações de mudança e dispara por tempo.
+ */
+void verificarEEnviarEstado(bool forcarHeartbeat) {
+    const ConfigSistema *cfg = memoria_obter_config();
+    if (cfg == NULL || !cfg->configurado) return;
+
+    bool portaFechadaAtual = estaPortaFechada();
+    bool travaAbertaAtual = obterEstadoTrava();
+    bool receberComandoAtual = obterPermissaoReceberComando(estadoAtual);
+    const char *nomeEstadoAtual = obterNomeEstado(estadoAtual);
+
+    // Detecta evento de alteração física de sensores ou transição da FSM
+    bool mudouSensorOuEstado = (primeiraExecucaoEnvio ||
+                                estadoAtual != estadoAnteriorEnvio ||
+                                portaFechadaAtual != ultimoEstadoPortaEnviado ||
+                                travaAbertaAtual != ultimoEstadoTravaEnviado);
+
+    if (forcarHeartbeat || mudouSensorOuEstado) {
+        bool sucesso = http_enviar_estado_heartbeat(nomeEstadoAtual, receberComandoAtual);
+        if (sucesso) {
+            estadoAnteriorEnvio = estadoAtual;
+            ultimoEstadoPortaEnviado = portaFechadaAtual;
+            ultimoEstadoTravaEnviado = travaAbertaAtual;
+            primeiraExecucaoEnvio = false;
+            tempoUltimoHeartbeatMs = millis(); // Reinicia o timer de Heartbeat
+        }
+    }
+}
+
+// ============================================================================
+// INICIALIZAÇÃO DO SISTEMA (SETUP)
+// ============================================================================
+void setup() {
+    Serial.begin(115200);
+    
+    inicializarDisplay();  
+    inicializarPorta();    
+    inicializarNFC();      
+    memoria_inicializar(); 
+
+    botao_inicializar(&btnAzul, PINO_BOTAO_AZUL);
+    botao_inicializar(&btnBranco, PINO_BOTAO_VERDE);
+    botao_inicializar(&btnVermelho, PINO_BOTAO_VERMELHO);
+
+    Serial.println(F("[MAIN] Sistema inicializado. Estado: ESTADO_PADRAO"));
+
+    const ConfigSistema *cfg = memoria_obter_config();
+    if (cfg != NULL && cfg->configurado) {
+        atualizarStatusTela("Conectando\nWi-Fi...", FONTE_PADRAO);
+        wifi_conectar(&cfg->wifi);
+        atualizarStatusTela("Padrao\nAprox. TAG", FONTE_PADRAO);
+    } else {
+        atualizarStatusTela("Nao Config\nBtn. Azul", FONTE_PADRAO);
+    }
+
+    estadoAtual = ESTADO_PADRAO;
+}
+
+// ============================================================================
+// LAÇO PRINCIPAL DE EXECUÇÃO (LOOP)
+// ============================================================================
+void loop() {
+    int cliqueAzul = botao_verificar_clique(&btnAzul);
+    int cliqueBranco = botao_verificar_clique(&btnBranco);
+    int cliqueVermelho = botao_verificar_clique(&btnVermelho);
+
+    unsigned long agoraMs = millis();
+
+    // ------------------------------------------------------------------------
+    // MONITORAMENTO GERAL DE HEARTBEAT E EVENTOS
+    // ------------------------------------------------------------------------
+    const ConfigSistema *cfg = memoria_obter_config();
+    bool estaConfigurado = (cfg != NULL && cfg->configurado);
+
+    if (estaConfigurado) {
+        // Garantia de Wi-Fi ativo
+        wifi_garantir_conexao(&cfg->wifi);
+
+        // 1. Disparo de Heartbeat por Intervalo de Tempo (Timer 15s)
+        if (agoraMs - tempoUltimoHeartbeatMs >= INTERVALO_HEARTBEAT_MS) {
+            verificarEEnviarEstado(true);
+        } else {
+            // 2. Disparo por Mudança de Estado ou Sensor (Event-Driven)
+            verificarEEnviarEstado(false);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // MÁQUINA DE ESTADOS FINITOS (FSM)
+    // ------------------------------------------------------------------------
+    switch (estadoAtual) {
+        
+        // --------------------------------------------------------------------
+        // ESTADO: ESTADO_PADRAO
+        // --------------------------------------------------------------------
+        case ESTADO_PADRAO: {
+            if (estaConfigurado) {
+                // Polling de Comandos da API (a cada 2s)
+                if (agoraMs - tempoUltimoPollingMs >= INTERVALO_POLLING_MS) {
+                    tempoUltimoPollingMs = agoraMs;
+
+                    if (http_buscar_comando_pendente(&comandoIdRemoto, tipoComandoRemoto, tagHexRemoto)) {
+                        Serial.print(F("[FSM] Roteador: Comando remoto detectado: "));
+                        Serial.println(tipoComandoRemoto);
+
+                        if (strcmp(tipoComandoRemoto, "ABRIR_PORTA") == 0) {
+                            if (!estaPortaFechada()) {
+                                http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, false, NULL, "FALHA_PORTA_JA_ABERTA");
+                                comandoIdRemoto = 0;
+                            } else {
+                                http_confirmar_comando_em_execucao(comandoIdRemoto, tipoComandoRemoto);
+                                abrirPorta();
+                                atualizarStatusTela("Acesso OK\nRemote", FONTE_PADRAO);
+                                estadoAtual = ESTADO_TRAVA_ABERTA;
+                                break;
+                            }
+                        }
+                        else if (strcmp(tipoComandoRemoto, "LER_NOVA_TAG") == 0) {
+                            http_confirmar_comando_em_execucao(comandoIdRemoto, tipoComandoRemoto);
+                            tempoInicioLerNovaTagMs = agoraMs;
+                            atualizarStatusTela("Aprox. Nova\nTAG", FONTE_PADRAO);
+                            estadoAtual = ESTADO_LER_NOVA_TAG_REMOTO;
+                            break;
+                        }
+                        else if (strcmp(tipoComandoRemoto, "ADICIONAR_TAG") == 0 || strcmp(tipoComandoRemoto, "REMOVER_TAG") == 0) {
+                            http_confirmar_comando_em_execucao(comandoIdRemoto, tipoComandoRemoto);
+                            estadoAtual = ESTADO_PROCESSAR_COMANDO_REMOTO;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Varredura do leitor RFID
+            int8_t statusNFC = lerTagNFC(&tagLida);
+            if (statusNFC == 1) {
+                if (estaConfigurado) {
+                    estadoAtual = ESTADO_PROCESSAR_ACESSO_LOCAL;
+                    break;
+                } else {
+                    atualizarStatusTela("Nao Config\nBtn. Azul", FONTE_PADRAO);
+                    tempoInicioMensagemMs = agoraMs;
+                    duracaoMensagemMs = 1500;
+                    estadoAnteriorMensagem = ESTADO_PADRAO;
+                    estadoAtual = ESTADO_EXIBIR_MENSAGEM_TEMPORARIA;
+                    break;
+                }
+            }
+
+            // Ações dos Botões Físicos
+            if (cliqueAzul == 1) {
+                estadoAtual = ESTADO_BLUETOOTH;
+                bt_inicializar("SmartLock_Setup");
+                atualizarStatusTela("Modo BT\nAguardando", FONTE_PADRAO);
+            }
+            else if (cliqueBranco == 1) {
+                if (estaConfigurado) {
+                    estadoAtual = ESTADO_GERENCIAR_TAG;
+                    atualizarStatusTela("Aprox.\nAdmin", FONTE_PADRAO);
+                } else {
+                    atualizarStatusTela("Configurar\nPrimeiro", FONTE_PADRAO);
+                    tempoInicioMensagemMs = agoraMs;
+                    duracaoMensagemMs = 1500;
+                    estadoAnteriorMensagem = ESTADO_PADRAO;
+                    estadoAtual = ESTADO_EXIBIR_MENSAGEM_TEMPORARIA;
+                }
+            }
+            else if (cliqueVermelho == 1) {
+                if (estaConfigurado) {
+                    estadoAtual = ESTADO_RESET_CONFIRMAR;
+                    atualizarStatusTela("Admin p/\nReset", FONTE_PADRAO);
+                } else {
+                    atualizarStatusTela("Configurar\nPrimeiro", FONTE_PADRAO);
+                    tempoInicioMensagemMs = agoraMs;
+                    duracaoMensagemMs = 1500;
+                    estadoAnteriorMensagem = ESTADO_PADRAO;
+                    estadoAtual = ESTADO_EXIBIR_MENSAGEM_TEMPORARIA;
+                }
+            }
+            break;
+        }
+
+        // --------------------------------------------------------------------
+        // ESTADO: ESTADO_PROCESSAR_ACESSO_LOCAL
+        // --------------------------------------------------------------------
+        case ESTADO_PROCESSAR_ACESSO_LOCAL: {
+            char tagHexBuffer[21];
+            formatarUidTexto(&tagLida, tagHexBuffer);
+
+            if (memoria_consulta_tag(&tagLida) == 1) {
+                Serial.println(F("[FSM] Acesso Presencial Autorizado."));
+                http_enviar_log_presencial("ACESSO_AUTORIZADO", "sucesso", tagHexBuffer);
+
+                atualizarStatusTela("Acesso OK", FONTE_PADRAO);
+                abrirPorta();
+                estadoAtual = ESTADO_TRAVA_ABERTA;
+            } else {
+                Serial.println(F("[FSM] Acesso Presencial Negado. TAG Invalida."));
+                http_enviar_log_presencial("ACESSO_NEGADO_TAG_INVALIDA", "falha", tagHexBuffer);
+
+                atualizarStatusTela("TAG Negada", FONTE_PADRAO);
+                tempoInicioMensagemMs = agoraMs;
+                duracaoMensagemMs = 1500;
+                estadoAnteriorMensagem = ESTADO_PADRAO;
+                estadoAtual = ESTADO_EXIBIR_MENSAGEM_TEMPORARIA;
+            }
+            break;
+        }
+
+        // --------------------------------------------------------------------
+        // ESTADO: ESTADO_TRAVA_ABERTA
+        // --------------------------------------------------------------------
+        case ESTADO_TRAVA_ABERTA: {
+            if (!estaPortaFechada()) {
+                fecharPorta();
+            }
+
+            if (estaPortaFechada() && !obterEstadoTrava()) {
+                Serial.println(F("[FSM] Porta reencostada. Finalizando ciclo do solenoide."));
+
+                if (comandoIdRemoto > 0) {
+                    http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, true, NULL, "COMANDO_ABRIR_PORTA_SUCESSO");
+                    comandoIdRemoto = 0;
+                }
+
+                atualizarStatusTela("Padrao\nAprox. TAG", FONTE_PADRAO);
+                estadoAtual = ESTADO_PADRAO;
+            }
+            break;
+        }
+
+        // --------------------------------------------------------------------
+        // ESTADO: ESTADO_PROCESSAR_COMANDO_REMOTO
+        // --------------------------------------------------------------------
+        case ESTADO_PROCESSAR_COMANDO_REMOTO: {
+            if (strcmp(tipoComandoRemoto, "ADICIONAR_TAG") == 0) {
+                TagNfc novaTagRemota;
+                if (!converterHexParaTag(tagHexRemoto, &novaTagRemota)) {
+                    http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, false, tagHexRemoto, "FALHA_FORMATO_TAG_INVALIDO");
+                    atualizarStatusTela("Erro Hex\nTag API", FONTE_PADRAO);
+                } else {
+                    int resultado = memoria_adicionar_tag_direto(&novaTagRemota);
+                    if (resultado == 1) {
+                        http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, true, tagHexRemoto, "COMANDO_ADCIONAR_TAG_SUCESSO");
+                        atualizarStatusTela("TAG Add\nRemote", FONTE_PADRAO);
+                    } else if (resultado == 0) {
+                        http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, false, tagHexRemoto, "FALHA_INCLUSAO_TAG_JA_EXISTE");
+                        atualizarStatusTela("TAG Ja\nExiste", FONTE_PADRAO);
+                    } else {
+                        http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, false, tagHexRemoto, "FALHA_INCLUSAO_MEMORIA_CHEIA");
+                        atualizarStatusTela("Memoria\nCheia", FONTE_PADRAO);
+                    }
+                }
+            }
+            else if (strcmp(tipoComandoRemoto, "REMOVER_TAG") == 0) {
+                TagNfc tagRemoverRemota;
+                if (!converterHexParaTag(tagHexRemoto, &tagRemoverRemota)) {
+                    http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, false, tagHexRemoto, "FALHA_FORMATO_TAG_INVALIDO");
+                    atualizarStatusTela("Erro Hex\nTag API", FONTE_PADRAO);
+                } else {
+                    int resultado = memoria_remover_tag_direto(&tagRemoverRemota);
+                    if (resultado == 1) {
+                        http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, true, tagHexRemoto, "COMANDO_REMOVER_TAG_SUCESSO");
+                        atualizarStatusTela("TAG Rmv\nRemote", FONTE_PADRAO);
+                    } else {
+                        http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, false, tagHexRemoto, "FALHA_REMOVER_TAG");
+                        atualizarStatusTela("TAG Nao\nAchada", FONTE_PADRAO);
+                    }
+                }
+            }
+
+            comandoIdRemoto = 0;
+            tempoInicioMensagemMs = agoraMs;
+            duracaoMensagemMs = 1500;
+            estadoAnteriorMensagem = ESTADO_PADRAO;
+            estadoAtual = ESTADO_EXIBIR_MENSAGEM_TEMPORARIA;
+            break;
+        }
+
+        // --------------------------------------------------------------------
+        // ESTADO: ESTADO_LER_NOVA_TAG_REMOTO
+        // --------------------------------------------------------------------
+        case ESTADO_LER_NOVA_TAG_REMOTO: {
+            if (agoraMs - tempoInicioLerNovaTagMs >= 30000) {
+                Serial.println(F("[FSM] Timeout na leitura remota de TAG."));
+                http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, false, NULL, "FALHA_LEITOR_RFID_TIMEOUT");
+                comandoIdRemoto = 0;
+                
+                atualizarStatusTela("Timeout\nLeitura", FONTE_PADRAO);
+                tempoInicioMensagemMs = agoraMs;
+                duracaoMensagemMs = 1500;
+                estadoAnteriorMensagem = ESTADO_PADRAO;
+                estadoAtual = ESTADO_EXIBIR_MENSAGEM_TEMPORARIA;
+                break;
+            }
+
+            int8_t statusNFC = lerTagNFC(&tagLida);
+            if (statusNFC == 1) {
+                char tagHexCapturada[21];
+                formatarUidTexto(&tagLida, tagHexCapturada);
+
+                Serial.print(F("[FSM] TAG capturada para a API: "));
+                Serial.println(tagHexCapturada);
+
+                http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, true, tagHexCapturada, "COMANDO_LER_NOVA_TAG_SUCESSO");
+                comandoIdRemoto = 0;
+
+                atualizarStatusTela("TAG Lida\nSucesso!", FONTE_PADRAO);
+                tempoInicioMensagemMs = agoraMs;
+                duracaoMensagemMs = 1500;
+                estadoAnteriorMensagem = ESTADO_PADRAO;
+                estadoAtual = ESTADO_EXIBIR_MENSAGEM_TEMPORARIA;
+            }
+            else if (statusNFC == -1) {
+                http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, false, NULL, "FALHA_LEITOR_RFID_HARDWARE");
+                comandoIdRemoto = 0;
+
+                atualizarStatusTela("Erro RFID\nHardware", FONTE_PADRAO);
+                tempoInicioMensagemMs = agoraMs;
+                duracaoMensagemMs = 1500;
+                estadoAnteriorMensagem = ESTADO_PADRAO;
+                estadoAtual = ESTADO_EXIBIR_MENSAGEM_TEMPORARIA;
+            }
+
+            if (cliqueVermelho == 1) {
+                http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, false, NULL, "FALHA_LEITOR_RFID_TIMEOUT");
+                comandoIdRemoto = 0;
+                atualizarStatusTela("Cancelado", FONTE_PADRAO);
+                tempoInicioMensagemMs = agoraMs;
+                duracaoMensagemMs = 1000;
+                estadoAnteriorMensagem = ESTADO_PADRAO;
+                estadoAtual = ESTADO_EXIBIR_MENSAGEM_TEMPORARIA;
+            }
+            break;
+        }
+
+        // --------------------------------------------------------------------
+        // ESTADO: ESTADO_EXIBIR_MENSAGEM_TEMPORARIA
+        // --------------------------------------------------------------------
+        case ESTADO_EXIBIR_MENSAGEM_TEMPORARIA: {
+            if (agoraMs - tempoInicioMensagemMs >= duracaoMensagemMs) {
+                if (estaConfigurado) {
+                    atualizarStatusTela("Padrao\nAprox. TAG", FONTE_PADRAO);
+                } else {
+                    atualizarStatusTela("Nao Config\nBtn. Azul", FONTE_PADRAO);
+                }
+                estadoAtual = estadoAnteriorMensagem;
+            }
+            break;
+        }
+
+        // --------------------------------------------------------------------
+        // ESTADO: ESTADO_GERENCIAR_TAG
+        // --------------------------------------------------------------------
+        case ESTADO_GERENCIAR_TAG: {
+            int8_t statusNFC = lerTagNFC(&tagLida);
+            if (statusNFC == 1) {
+                if (cfg != NULL && compararTags(&tagLida, &cfg->tagMaster)) {
+                    atualizarStatusTela("Admin OK!\nAprox. TAG", FONTE_PADRAO);
+                    estadoAtual = ESTADO_AGUARDAR_NOVA_TAG;
+                } else {
+                    char tagHexBuffer[21];
+                    formatarUidTexto(&tagLida, tagHexBuffer);
+
+                    http_enviar_log_presencial("GERENCIAR_TAG_NEGADO_TAG_ADMIN_INVALIDA", "falha", tagHexBuffer);
+
+                    atualizarStatusTela("TAG Admin\nInvalida", FONTE_PADRAO);
+                    tempoInicioMensagemMs = agoraMs;
+                    duracaoMensagemMs = 1500;
+                    estadoAnteriorMensagem = ESTADO_PADRAO;
+                    estadoAtual = ESTADO_EXIBIR_MENSAGEM_TEMPORARIA;
+                }
+            }
+
+            if (cliqueVermelho == 1) {
+                atualizarStatusTela("Padrao\nAprox. TAG", FONTE_PADRAO);
+                estadoAtual = ESTADO_PADRAO;
+            }
+            break;
+        }
+
+        // --------------------------------------------------------------------
+        // ESTADO: ESTADO_AGUARDAR_NOVA_TAG
+        // --------------------------------------------------------------------
+        case ESTADO_AGUARDAR_NOVA_TAG: {
+            int8_t statusNFC = lerTagNFC(&tagLida);
+            if (statusNFC == 1) {
+                if (cfg != NULL) {
+                    char tagHexBuffer[21];
+                    formatarUidTexto(&tagLida, tagHexBuffer);
+
+                    int resultado = memoria_add_rmv_tag(&cfg->tagMaster, &tagLida);
+
+                    if (resultado == 1) {
+                        http_sincronizar_inclusao_local_tag(tagHexBuffer);
+                        atualizarStatusTela("TAG Add\nLocal", FONTE_PADRAO);
+                    } else if (resultado == 0) {
+                        http_sincronizar_exclusao_local_tag(tagHexBuffer);
+                        atualizarStatusTela("TAG Rmv\nLocal", FONTE_PADRAO);
+                    } else {
+                        atualizarStatusTela("Erro\nCadastro", FONTE_PADRAO);
+                    }
+                }
+
+                tempoInicioMensagemMs = agoraMs;
+                duracaoMensagemMs = 1500;
+                estadoAnteriorMensagem = ESTADO_PADRAO;
+                estadoAtual = ESTADO_EXIBIR_MENSAGEM_TEMPORARIA;
+            }
+
+            if (cliqueVermelho == 1) {
+                atualizarStatusTela("Padrao\nAprox. TAG", FONTE_PADRAO);
+                estadoAtual = ESTADO_PADRAO;
+            }
+            break;
+        }
+
+        // --------------------------------------------------------------------
+        // ESTADO: ESTADO_BLUETOOTH
+        // --------------------------------------------------------------------
+        case ESTADO_BLUETOOTH: {
+            int statusBt = bt_ler_entradas(&cfgS);
+            
+            if (statusBt == 2) {
+                bt_desligar();
+                estadoAtual = ESTADO_SOLICITAR_TAG_ADMIN_BT;
+                atualizarStatusTela("Cad. TAG\nAdmin", FONTE_PADRAO);
+            }
+
+            if (cliqueVermelho == 1) {
+                bt_desligar();
+                if (estaConfigurado) {
+                    atualizarStatusTela("Padrao\nAprox. TAG", FONTE_PADRAO);
+                } else {
+                    atualizarStatusTela("Nao Config\nBtn. Azul", FONTE_PADRAO);
+                }
+                estadoAtual = ESTADO_PADRAO;
+            }
+            break;
+        }
+
+        // --------------------------------------------------------------------
+        // ESTADO: ESTADO_SOLICITAR_TAG_ADMIN_BT
+        // --------------------------------------------------------------------
+        case ESTADO_SOLICITAR_TAG_ADMIN_BT: {
+            int8_t statusNFC = lerTagNFC(&tagLida);
+            if (statusNFC == 1) {
+                copiarTag(&cfgS.tagMaster, &tagLida);
+                memoria_configurar(&cfgS);
+
+                atualizarStatusTela("Conectando\nWi-Fi...", FONTE_PADRAO);
+                wifi_conectar(&cfgS.wifi);
+
+                atualizarStatusTela("Registrando\nna API...", FONTE_PADRAO);
+                http_registrar_provisionamento();
+
+                atualizarStatusTela("Admin & Reg.\nSalvos!", FONTE_PADRAO);
+                tempoInicioMensagemMs = agoraMs;
+                duracaoMensagemMs = 1500;
+                estadoAnteriorMensagem = ESTADO_PADRAO;
+                estadoAtual = ESTADO_EXIBIR_MENSAGEM_TEMPORARIA;
+            }
+
+            if (cliqueVermelho == 1) {
+                atualizarStatusTela("Nao Config\nBtn. Azul", FONTE_PADRAO);
+                estadoAtual = ESTADO_PADRAO;
+            }
+            break;
+        }
+
+        // --------------------------------------------------------------------
+        // ESTADO: ESTADO_RESET_CONFIRMAR
+        // --------------------------------------------------------------------
+        case ESTADO_RESET_CONFIRMAR: {
+            int8_t statusNFC = lerTagNFC(&tagLida);
+            if (statusNFC == 1) {
+                if (cfg != NULL && compararTags(&tagLida, &cfg->tagMaster)) {
+                    atualizarStatusTela("Reset?\nA:SIM V:NAO", FONTE_PADRAO);
+                    estadoAtual = ESTADO_RESET;
+                } else {
+                    char tagHexBuffer[21];
+                    formatarUidTexto(&tagLida, tagHexBuffer);
+
+                    http_enviar_log_presencial("RESET_NEGADO_TAG_ADMIN_INVALIDA", "falha", tagHexBuffer);
+
+                    atualizarStatusTela("Admin\nNegado", FONTE_PADRAO);
+                    tempoInicioMensagemMs = agoraMs;
+                    duracaoMensagemMs = 1500;
+                    estadoAnteriorMensagem = ESTADO_PADRAO;
+                    estadoAtual = ESTADO_EXIBIR_MENSAGEM_TEMPORARIA;
+                }
+            }
+
+            if (cliqueVermelho == 1) {
+                atualizarStatusTela("Padrao\nAprox. TAG", FONTE_PADRAO);
+                estadoAtual = ESTADO_PADRAO;
+            }
+            break;
+        }
+
+        // --------------------------------------------------------------------
+        // ESTADO: ESTADO_RESET
+        // --------------------------------------------------------------------
+        case ESTADO_RESET: {
+            if (cliqueAzul == 1) {
+                Serial.println(F("[FSM] Executando Reset de Fábrica..."));
+                atualizarStatusTela("Resetando\nAPI & RAM...", FONTE_PADRAO);
+
+                http_enviar_reset_fabrica();
+                memoria_reset_sistema();
+
+                atualizarStatusTela("Reset Concl.\nIniciando", FONTE_PADRAO);
+                tempoInicioMensagemMs = agoraMs;
+                duracaoMensagemMs = 1500;
+                estadoAnteriorMensagem = ESTADO_PADRAO;
+                estadoAtual = ESTADO_EXIBIR_MENSAGEM_TEMPORARIA;
+            } 
+            else if (cliqueVermelho == 1) {
+                atualizarStatusTela("Padrao\nAprox. TAG", FONTE_PADRAO);
+                estadoAtual = ESTADO_PADRAO;
+            }
+            break;
+        }
+    }
+}

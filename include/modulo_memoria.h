@@ -18,6 +18,15 @@
 // Capacidade máxima do vetor de TAGs cadastradas em memória RAM
 #define MAX_TAGS_CADASTRADAS 20
 
+/*
+ * Fila de sincronização de TAGs: guarda as inclusões/exclusões feitas nos modos
+ * Offline e Semi-online para enviá-las à API quando o armário voltar ao modo Online.
+ * Cada TAG aparece no máximo uma vez, com a última operação feita nela.
+ */
+#define MAX_PENDENCIAS_TAGS  (MAX_TAGS_CADASTRADAS * 2)
+#define PENDENCIA_INCLUSAO   1  // Enviar via POST   /esp32/lockers/{mac}/tags
+#define PENDENCIA_EXCLUSAO   2  // Enviar via DELETE /esp32/lockers/{mac}/tags/{uid}
+
 /**
  * @brief Inicializa o módulo de memória, zerando a estrutura de configuração e o vetor de TAGs.
  * @return 1 para sucesso na inicialização.
@@ -99,5 +108,25 @@ const ConfigSistema* memoria_obter_config(void);
  * @return Número de TAGs registradas (0 a MAX_TAGS_CADASTRADAS).
  */
 uint8_t memoria_obter_quantidade_tags(void);
+
+/**
+ * @brief Registra (ou atualiza) a operação pendente de uma TAG na fila de sincronização.
+ * @param tag TAG afetada.
+ * @param operacao PENDENCIA_INCLUSAO ou PENDENCIA_EXCLUSAO.
+ * @return 1 se registrada, -1 se a fila estiver cheia ou os parâmetros forem inválidos.
+ */
+int memoria_pendencia_registrar(const TagNfc *tag, uint8_t operacao);
+
+/** @brief Quantidade de operações de TAG aguardando sincronização com a API. */
+uint8_t memoria_pendencia_quantidade(void);
+
+/**
+ * @brief Lê a pendência mais antiga da fila (sem removê-la).
+ * @return true se havia pendência.
+ */
+bool memoria_pendencia_primeira(TagNfc *tagSaida, uint8_t *operacaoSaida);
+
+/** @brief Remove a pendência mais antiga da fila (após enviá-la à API). */
+void memoria_pendencia_remover_primeira(void);
 
 #endif // MODULO_MEMORIA_H

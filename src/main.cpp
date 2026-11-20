@@ -71,6 +71,171 @@ unsigned long tempoUltimoPollingMs = 0;     // Controle do intervalo de 2s do Po
 unsigned long tempoInicioMensagemMs = 0;    // Controle da duração de telas temporárias
 unsigned long duracaoMensagemMs = 1500;      // Duração padrão das exibições no OLED
 unsigned long tempoInicioLerNovaTagMs = 0;  // Controle de timeout do comando LER_NOVA_TAG
+unsigned long tempoAberturaTravaMs = 0;     // Momento em que o relé da trava foi acionado
+
+/**
+ * @brief Envia imediatamente o estado atual para a API (fora do ciclo de 15s) e
+ *        reinicia o temporizador do heartbeat. Usado nas transições da trava para
+ *        que a Dashboard veja porta/trava atualizadas sem esperar o próximo ciclo.
+ */
+void enviarEstadoAgora(const char *estadoFsm, bool receberComando) {
+    tempoUltimoHeartbeatMs = millis();
+    http_enviar_estado_heartbeat(estadoFsm, receberComando);
+}
+
+/**
+ * @brief Aciona o relé da trava e registra o instante do acionamento.
+ */
+void liberarTrava(void) {
+    abrirPorta();
+    tempoAberturaTravaMs = millis();
+    enviarEstadoAgora("ESTADO_TRAVA_ABERTA", false);
+}
+
+// ============================================================================
+// MODOS DE FUNCIONAMENTO (OFFLINE / SEMI-ONLINE / ONLINE)
+// ----------------------------------------------------------------------------
+//  OFFLINE     (0): sem Wi-Fi. Setup, gerenciamento de TAGs e acesso por TAG
+//                   funcionam localmente. Sem reset e sem requisições HTTP.
+//  SEMI-ONLINE (1): Wi-Fi conectado, API fora do ar. Igual ao Offline, mas consulta
+//                   GET /health a cada INTERVALO_VERIFICACAO_API_MS.
+//  ONLINE      (2): Wi-Fi e API OK. Tudo habilitado. Ao entrar neste modo envia
+//                   as inclusões/exclusões de TAGs feitas enquanto estava sem API.
+// ============================================================================
+int modoOperacao = MODO_OFFLINE;              // Modo atual do armário
+unsigned long tempoUltimaVerificacaoApiMs = 0; // Última consulta ao GET /health
+bool verificarApiAgora = true;                 // Força consultar /health na próxima verificação
+
+/**
+ * @brief Mostra a tela de repouso no OLED indicando o modo de funcionamento.
+ */
+void exibirTelaPadrao(void) {
+    const ConfigSistema *cfg = memoria_obter_config();
+    if (cfg == NULL || !cfg->configurado) {
+        atualizarStatusTela("Nao Config\nBtn. Azul", FONTE_PADRAO);
+        return;
+    }
+    switch (modoOperacao) {
+        case MODO_ONLINE:      atualizarStatusTela("Online\nAprox. TAG", FONTE_PADRAO);   break;
+        case MODO_SEMI_ONLINE: atualizarStatusTela("Sem API\nAprox. TAG", FONTE_PADRAO);  break;
+        default:               atualizarStatusTela("Sem WiFi\nAprox. TAG", FONTE_PADRAO); break;
+    }
+}
+
+/**
+ * @brief Verifica as condições de conexão do armário.
+ * @return 0 (MODO_OFFLINE), 1 (MODO_SEMI_ONLINE) ou 2 (MODO_ONLINE).
+ *
+ * No modo Online não consulta o /health: o heartbeat e o polling já mostram se a API
+ * responde (se falharem, http_api_esta_acessivel() fica false e o armário cai para
+ * Semi-online). No Semi-online consulta o /health em intervalos, para não travar o armário.
+ */
+int verificarModoOperacao(void) {
+    if (!wifi_esta_conectado()) {
+        verificarApiAgora = true; // Ao reconectar o Wi-Fi, consulta a API imediatamente
+        return MODO_OFFLINE;
+    }
+
+    if (modoOperacao == MODO_ONLINE && http_api_esta_acessivel()) {
+        return MODO_ONLINE;
+    }
+
+    unsigned long agoraMs = millis();
+    if (verificarApiAgora || agoraMs - tempoUltimaVerificacaoApiMs >= INTERVALO_VERIFICACAO_API_MS) {
+        verificarApiAgora = false;
+        tempoUltimaVerificacaoApiMs = agoraMs;
+        if (http_verificar_saude()) {
+            return MODO_ONLINE;
+        }
+    }
+    return MODO_SEMI_ONLINE;
+}
+
+/**
+ * @brief Envia à API as inclusões/exclusões de TAGs feitas sem conexão (só no modo Online).
+ */
+void sincronizarTagsPendentes(void) {
+    if (modoOperacao != MODO_ONLINE) return;
+
+    TagNfc tag;
+    uint8_t operacao;
+    while (memoria_pendencia_primeira(&tag, &operacao)) {
+        char tagHex[21];
+        formatarUidTexto(&tag, tagHex);
+
+        bool enviado = (operacao == PENDENCIA_INCLUSAO)
+            ? http_sincronizar_inclusao_local_tag(tagHex)
+            : http_sincronizar_exclusao_local_tag(tagHex);
+
+        if (enviado) {
+            memoria_pendencia_remover_primeira();
+        } else if (http_api_esta_acessivel()) {
+            // A API respondeu com erro: repetir não resolveria, então descarta para não travar a fila
+            Serial.print(F("[SYNC] API recusou a sincronização da TAG "));
+            Serial.print(tagHex);
+            Serial.println(F(". Pendência descartada."));
+            memoria_pendencia_remover_primeira();
+        } else {
+            // A conexão caiu: mantém o restante da fila para a próxima vez que ficar Online
+            Serial.println(F("[SYNC] Conexão perdida durante a sincronização. Tentando depois."));
+            return;
+        }
+    }
+}
+
+/**
+ * @brief Rotina executada ao entrar no modo Online.
+ */
+void sincronizarAoFicarOnline(void) {
+    const ConfigSistema *cfg = memoria_obter_config();
+    if (cfg == NULL || !cfg->configurado) return;
+
+    // Setup feito sem conexão: o armário ainda não foi registrado na API
+    if (cfg->macAddress[0] == '\0' || cfg->tokenEsp32[0] == '\0') {
+        Serial.println(F("[SYNC] Armário ainda não registrado na API. Registrando..."));
+        if (!http_registrar_provisionamento()) return;
+    }
+
+    if (memoria_pendencia_quantidade() > 0) {
+        Serial.print(F("[SYNC] Sincronizando TAGs pendentes: "));
+        Serial.println(memoria_pendencia_quantidade());
+        sincronizarTagsPendentes();
+    }
+
+    enviarEstadoAgora("ESTADO_PADRAO", true);
+}
+
+/**
+ * @brief Atualiza o modo de funcionamento e executa as ações de transição.
+ */
+void atualizarModoOperacao(void) {
+    int novoModo = verificarModoOperacao();
+    if (novoModo == modoOperacao) return;
+
+    modoOperacao = novoModo;
+    http_definir_requisicoes_habilitadas(novoModo == MODO_ONLINE);
+
+    Serial.print(F("[MODO] Novo modo de funcionamento: "));
+    Serial.println(novoModo == MODO_ONLINE ? F("ONLINE") :
+                   novoModo == MODO_SEMI_ONLINE ? F("SEMI-ONLINE") : F("OFFLINE"));
+
+    if (novoModo == MODO_ONLINE) {
+        sincronizarAoFicarOnline();
+    }
+    if (estadoAtual == ESTADO_PADRAO) {
+        exibirTelaPadrao();
+    }
+}
+
+/**
+ * @brief Recomeça a detecção do modo do zero (boot, fim do setup e reset de fábrica).
+ */
+void reavaliarModoOperacao(void) {
+    modoOperacao = MODO_OFFLINE;
+    http_definir_requisicoes_habilitadas(false);
+    verificarApiAgora = true;
+    atualizarModoOperacao();
+}
 
 // ============================================================================
 // INICIALIZAÇÃO DO SISTEMA (SETUP)
@@ -99,7 +264,11 @@ void setup() {
         // Se configurado, tenta conectar ao Wi-Fi
         atualizarStatusTela("Conectando\nWi-Fi...", FONTE_PADRAO);
         wifi_conectar(&cfg->wifi);
-        atualizarStatusTela("Padrao\nAprox. TAG", FONTE_PADRAO);
+
+        // Descobre o modo inicial (Offline / Semi-online / Online). Se ficar Online,
+        // registra o armário caso o setup tenha sido feito sem API e envia TAGs pendentes.
+        reavaliarModoOperacao();
+        exibirTelaPadrao();
     } else {
         // Se não configurado, exibe aviso solicitando o uso do Botão Azul para Setup
         atualizarStatusTela("Nao Config\nBtn. Azul", FONTE_PADRAO);
@@ -137,14 +306,21 @@ void loop() {
                 // Manutenção contínua da conexão Wi-Fi
                 wifi_garantir_conexao(&cfg->wifi);
 
+                // Verifica o modo de funcionamento (Offline / Semi-online / Online)
+                atualizarModoOperacao();
+
                 // Disparo periódico do Heartbeat (a cada 15 segundos)
-                if (agoraMs - tempoUltimoHeartbeatMs >= INTERVALO_HEARTBEAT_MS) {
+                if (modoOperacao == MODO_ONLINE && agoraMs - tempoUltimoHeartbeatMs >= INTERVALO_HEARTBEAT_MS) {
                     tempoUltimoHeartbeatMs = agoraMs;
-                    http_enviar_estado_heartbeat("ESTADO_PADRAO");
+                    if (cfg->tokenEsp32[0] == '\0') {
+                        sincronizarAoFicarOnline();
+                    } else {
+                        http_enviar_estado_heartbeat("ESTADO_PADRAO", true);
+                    }
                 }
 
                 // Disparo periódico do Polling de Comandos (a cada 2 segundos)
-                if (agoraMs - tempoUltimoPollingMs >= INTERVALO_POLLING_MS) {
+                if (modoOperacao == MODO_ONLINE && cfg->tokenEsp32[0] != '\0' && agoraMs - tempoUltimoPollingMs >= INTERVALO_POLLING_MS) {
                     tempoUltimoPollingMs = agoraMs;
 
                     if (http_buscar_comando_pendente(&comandoIdRemoto, tipoComandoRemoto, tagHexRemoto)) {
@@ -157,7 +333,11 @@ void loop() {
                                 comandoIdRemoto = 0;
                             } else {
                                 http_confirmar_comando_em_execucao(comandoIdRemoto, tipoComandoRemoto);
-                                abrirPorta();
+                                // Conclui o comando assim que o relé é acionado: a Dashboard recebe a
+                                // confirmação na hora, sem depender de a porta ser aberta e fechada.
+                                http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, true, NULL, "COMANDO_ABRIR_PORTA_SUCESSO");
+                                comandoIdRemoto = 0;
+                                liberarTrava();
                                 atualizarStatusTela("Acesso OK\nRemote", FONTE_PADRAO);
                                 estadoAtual = ESTADO_TRAVA_ABERTA;
                                 break;
@@ -199,10 +379,19 @@ void loop() {
 
             // 3. Decisão de transição por acionamento dos Botões Físicos
             if (cliqueAzul == 1) {
-                // Botão Azul -> ÚNICO botão funcional quando não configurado! Inicia Setup (Terminal/BT)
-                estadoAtual = ESTADO_BLUETOOTH;
-                bt_inicializar("SmartLock_Setup");
-                atualizarStatusTela("Modo BT\nAguardando", FONTE_PADRAO);
+                if (estaConfigurado) {
+                    // Rejeita novo setup enquanto o armário já estiver configurado
+                    atualizarStatusTela("Ja Config.\nUse Reset", FONTE_PADRAO);
+                    tempoInicioMensagemMs = agoraMs;
+                    duracaoMensagemMs = 1500;
+                    estadoAnteriorMensagem = ESTADO_PADRAO;
+                    estadoAtual = ESTADO_EXIBIR_MENSAGEM_TEMPORARIA;
+                } else {
+                    // Botão Azul -> ÚNICO botão funcional quando não configurado! Inicia Setup (Terminal/BT)
+                    estadoAtual = ESTADO_BLUETOOTH;
+                    bt_inicializar("SmartLock_Setup");
+                    atualizarStatusTela("Modo BT\nAguardando", FONTE_PADRAO);
+                }
             }
             else if (cliqueBranco == 1) {
                 if (estaConfigurado) {
@@ -219,7 +408,15 @@ void loop() {
                 }
             }
             else if (cliqueVermelho == 1) {
-                if (estaConfigurado) {
+                if (estaConfigurado && modoOperacao != MODO_ONLINE) {
+                    // Reset só no modo Online: a API precisa ser avisada de que o armário foi desvinculado
+                    atualizarStatusTela("Reset so\nOnline", FONTE_PADRAO);
+                    tempoInicioMensagemMs = agoraMs;
+                    duracaoMensagemMs = 1500;
+                    estadoAnteriorMensagem = ESTADO_PADRAO;
+                    estadoAtual = ESTADO_EXIBIR_MENSAGEM_TEMPORARIA;
+                }
+                else if (estaConfigurado) {
                     // Botão Vermelho -> Solicitação de reset de fábrica
                     estadoAtual = ESTADO_RESET_CONFIRMAR;
                     atualizarStatusTela("Admin p/\nReset", FONTE_PADRAO);
@@ -247,7 +444,7 @@ void loop() {
                 http_enviar_log_presencial("ACESSO_AUTORIZADO", "sucesso", tagHexBuffer);
 
                 atualizarStatusTela("Acesso OK", FONTE_PADRAO);
-                abrirPorta();
+                liberarTrava();
                 estadoAtual = ESTADO_TRAVA_ABERTA;
             } else {
                 Serial.println(F("[FSM] Acesso Presencial Negado. TAG Invalida."));
@@ -266,19 +463,24 @@ void loop() {
         // ESTADO: ESTADO_TRAVA_ABERTA
         // --------------------------------------------------------------------
         case ESTADO_TRAVA_ABERTA: {
-            if (!estaPortaFechada()) {
+            // Sai deste estado em dois casos, sempre desligando o relé:
+            //  1) A porta foi aberta (fim de curso liberado): o solenoide já cumpriu seu papel.
+            //  2) Ninguém abriu a porta dentro de TEMPO_MAXIMO_TRAVA_ABERTA_MS: evita deixar o
+            //     solenoide energizado indefinidamente (aquecimento) e o ESP32 preso aqui.
+            // De volta ao ESTADO_PADRAO, polling e heartbeat continuam mesmo com a porta aberta;
+            // o heartbeat informa porta_fechada=false enquanto ela não for fechada.
+            bool portaAberta = !estaPortaFechada();
+            bool tempoEsgotado = (agoraMs - tempoAberturaTravaMs >= TEMPO_MAXIMO_TRAVA_ABERTA_MS);
+
+            if (portaAberta || tempoEsgotado) {
                 fecharPorta();
-            }
-
-            if (estaPortaFechada() && !obterEstadoTrava()) {
-                Serial.println(F("[FSM] Porta reencostada. Finalizando ciclo do solenoide."));
-
-                if (comandoIdRemoto > 0) {
-                    http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, true, NULL, "COMANDO_ABRIR_PORTA_SUCESSO");
-                    comandoIdRemoto = 0;
+                if (portaAberta) {
+                    Serial.println(F("[FSM] Porta aberta. Relé da trava desligado."));
+                } else {
+                    Serial.println(F("[FSM] Porta não foi aberta a tempo. Trava fechada novamente."));
                 }
-
-                atualizarStatusTela("Padrao\nAprox. TAG", FONTE_PADRAO);
+                enviarEstadoAgora("ESTADO_PADRAO", true);
+                exibirTelaPadrao();
                 estadoAtual = ESTADO_PADRAO;
             }
             break;
@@ -299,7 +501,9 @@ void loop() {
                         http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, true, tagHexRemoto, "COMANDO_ADCIONAR_TAG_SUCESSO");
                         atualizarStatusTela("TAG Add\nRemote", FONTE_PADRAO);
                     } else if (resultado == 0) {
-                        http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, false, tagHexRemoto, "FALHA_INCLUSAO_TAG_JA_EXISTE");
+                        // A TAG já estava na memória: o objetivo do comando (TAG autorizada) já foi
+                        // atingido, então responde sucesso para API e Dashboard ficarem em sincronia.
+                        http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, true, tagHexRemoto, "TAG já estava cadastrada no armário.");
                         atualizarStatusTela("TAG Ja\nExiste", FONTE_PADRAO);
                     } else {
                         http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, false, tagHexRemoto, "FALHA_INCLUSAO_MEMORIA_CHEIA");
@@ -318,7 +522,9 @@ void loop() {
                         http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, true, tagHexRemoto, "COMANDO_REMOVER_TAG_SUCESSO");
                         atualizarStatusTela("TAG Rmv\nRemote", FONTE_PADRAO);
                     } else {
-                        http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, false, tagHexRemoto, "FALHA_REMOVER_TAG");
+                        // A TAG não estava na memória: o resultado desejado (TAG sem acesso) já vale,
+                        // então responde sucesso para a API remover a permissão do banco também.
+                        http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, true, tagHexRemoto, "TAG não constava no armário.");
                         atualizarStatusTela("TAG Nao\nAchada", FONTE_PADRAO);
                     }
                 }
@@ -357,10 +563,25 @@ void loop() {
                 Serial.print(F("[FSM] TAG capturada para a API: "));
                 Serial.println(tagHexCapturada);
 
-                http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, true, tagHexCapturada, "COMANDO_LER_NOVA_TAG_SUCESSO");
+                // A TAG lida precisa ser gravada na memória local, senão ela aparece como
+                // autorizada na Dashboard mas a porta não abre ao aproximá-la.
+                const ConfigSistema *cfg = memoria_obter_config();
+                if (cfg != NULL && compararTags(&tagLida, &cfg->tagMaster)) {
+                    http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, false, tagHexCapturada, "FALHA_TAG_ADMIN_NAO_PERMITIDA");
+                    atualizarStatusTela("TAG Admin\nNao Permit.", FONTE_PADRAO);
+                } else {
+                    int resultado = memoria_adicionar_tag_direto(&tagLida);
+                    if (resultado >= 0) {
+                        // 1 = adicionada agora, 0 = já estava cadastrada: nos dois casos a TAG fica autorizada
+                        http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, true, tagHexCapturada, "COMANDO_LER_NOVA_TAG_SUCESSO");
+                        atualizarStatusTela("TAG Lida\nSucesso!", FONTE_PADRAO);
+                    } else {
+                        http_concluir_comando(comandoIdRemoto, tipoComandoRemoto, false, tagHexCapturada, "FALHA_INCLUSAO_MEMORIA_CHEIA");
+                        atualizarStatusTela("Memoria\nCheia", FONTE_PADRAO);
+                    }
+                }
                 comandoIdRemoto = 0;
 
-                atualizarStatusTela("TAG Lida\nSucesso!", FONTE_PADRAO);
                 tempoInicioMensagemMs = agoraMs;
                 duracaoMensagemMs = 1500;
                 estadoAnteriorMensagem = ESTADO_PADRAO;
@@ -394,12 +615,7 @@ void loop() {
         // --------------------------------------------------------------------
         case ESTADO_EXIBIR_MENSAGEM_TEMPORARIA: {
             if (agoraMs - tempoInicioMensagemMs >= duracaoMensagemMs) {
-                const ConfigSistema *cfg = memoria_obter_config();
-                if (cfg != NULL && cfg->configurado) {
-                    atualizarStatusTela("Padrao\nAprox. TAG", FONTE_PADRAO);
-                } else {
-                    atualizarStatusTela("Nao Config\nBtn. Azul", FONTE_PADRAO);
-                }
+                exibirTelaPadrao();
                 estadoAtual = estadoAnteriorMensagem;
             }
             break;
@@ -430,7 +646,7 @@ void loop() {
             }
 
             if (cliqueVermelho == 1) {
-                atualizarStatusTela("Padrao\nAprox. TAG", FONTE_PADRAO);
+                exibirTelaPadrao();
                 estadoAtual = ESTADO_PADRAO;
             }
             break;
@@ -444,16 +660,17 @@ void loop() {
             if (statusNFC == 1) {
                 const ConfigSistema *cfg = memoria_obter_config();
                 if (cfg != NULL) {
-                    char tagHexBuffer[21];
-                    formatarUidTexto(&tagLida, tagHexBuffer);
-
                     int resultado = memoria_add_rmv_tag(&cfg->tagMaster, &tagLida);
 
+                    // A alteração entra na fila de sincronização (salva na flash). No modo Online
+                    // ela é enviada na hora; nos modos Offline/Semi-online, quando voltar ao Online.
                     if (resultado == 1) {
-                        http_sincronizar_inclusao_local_tag(tagHexBuffer);
+                        memoria_pendencia_registrar(&tagLida, PENDENCIA_INCLUSAO);
+                        sincronizarTagsPendentes();
                         atualizarStatusTela("TAG Add\nLocal", FONTE_PADRAO);
                     } else if (resultado == 0) {
-                        http_sincronizar_exclusao_local_tag(tagHexBuffer);
+                        memoria_pendencia_registrar(&tagLida, PENDENCIA_EXCLUSAO);
+                        sincronizarTagsPendentes();
                         atualizarStatusTela("TAG Rmv\nLocal", FONTE_PADRAO);
                     } else {
                         atualizarStatusTela("Erro\nCadastro", FONTE_PADRAO);
@@ -467,7 +684,7 @@ void loop() {
             }
 
             if (cliqueVermelho == 1) {
-                atualizarStatusTela("Padrao\nAprox. TAG", FONTE_PADRAO);
+                exibirTelaPadrao();
                 estadoAtual = ESTADO_PADRAO;
             }
             break;
@@ -487,12 +704,7 @@ void loop() {
 
             if (cliqueVermelho == 1) {
                 bt_desligar();
-                const ConfigSistema *cfg = memoria_obter_config();
-                if (cfg != NULL && cfg->configurado) {
-                    atualizarStatusTela("Padrao\nAprox. TAG", FONTE_PADRAO);
-                } else {
-                    atualizarStatusTela("Nao Config\nBtn. Azul", FONTE_PADRAO);
-                }
+                exibirTelaPadrao();
                 estadoAtual = ESTADO_PADRAO;
             }
             break;
@@ -510,10 +722,16 @@ void loop() {
                 atualizarStatusTela("Conectando\nWi-Fi...", FONTE_PADRAO);
                 wifi_conectar(&cfgS.wifi);
 
-                atualizarStatusTela("Registrando\nna API...", FONTE_PADRAO);
-                http_registrar_provisionamento();
+                // Se a API estiver online, o armário é registrado agora; senão o registro
+                // acontece automaticamente quando ele entrar no modo Online.
+                atualizarStatusTela("Checando\nAPI...", FONTE_PADRAO);
+                reavaliarModoOperacao();
 
-                atualizarStatusTela("Admin & Reg.\nSalvos!", FONTE_PADRAO);
+                if (modoOperacao == MODO_ONLINE) {
+                    atualizarStatusTela("Admin & Reg.\nSalvos!", FONTE_PADRAO);
+                } else {
+                    atualizarStatusTela("Salvo\nSem API", FONTE_PADRAO);
+                }
                 tempoInicioMensagemMs = agoraMs;
                 duracaoMensagemMs = 1500;
                 estadoAnteriorMensagem = ESTADO_PADRAO;
@@ -552,7 +770,7 @@ void loop() {
             }
 
             if (cliqueVermelho == 1) {
-                atualizarStatusTela("Padrao\nAprox. TAG", FONTE_PADRAO);
+                exibirTelaPadrao();
                 estadoAtual = ESTADO_PADRAO;
             }
             break;
@@ -566,17 +784,22 @@ void loop() {
                 Serial.println(F("[FSM] Executando Reset de Fábrica..."));
                 atualizarStatusTela("Resetando\nAPI & RAM...", FONTE_PADRAO);
 
-                http_enviar_reset_fabrica();
-                memoria_reset_sistema();
-
-                atualizarStatusTela("Reset Concl.\nIniciando", FONTE_PADRAO);
+                // Só apaga a memória local se a API confirmou o desvinculo; caso contrário
+                // a API continuaria considerando este armário ativo.
+                if (http_enviar_reset_fabrica()) {
+                    memoria_reset_sistema();
+                    reavaliarModoOperacao();
+                    atualizarStatusTela("Reset Concl.\nIniciando", FONTE_PADRAO);
+                } else {
+                    atualizarStatusTela("Reset\nFalhou", FONTE_PADRAO);
+                }
                 tempoInicioMensagemMs = agoraMs;
                 duracaoMensagemMs = 1500;
                 estadoAnteriorMensagem = ESTADO_PADRAO;
                 estadoAtual = ESTADO_EXIBIR_MENSAGEM_TEMPORARIA;
             } 
             else if (cliqueVermelho == 1) {
-                atualizarStatusTela("Padrao\nAprox. TAG", FONTE_PADRAO);
+                exibirTelaPadrao();
                 estadoAtual = ESTADO_PADRAO;
             }
             break;

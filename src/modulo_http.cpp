@@ -15,6 +15,28 @@
 #include "modulo_memoria.h"
 #include "modulo_porta.h"
 
+// Requisições só são feitas no modo Online (a Main controla via http_definir_requisicoes_habilitadas)
+static bool requisicoesHabilitadas = false;
+
+// true se a última requisição recebeu qualquer resposta HTTP da API (mesmo que de erro)
+static bool apiAcessivel = false;
+
+/**
+ * @brief Registra se a API respondeu. Códigos negativos do HTTPClient indicam falha
+ *        de conexão/timeout, ou seja, a API não está acessível.
+ */
+static void registrarRespostaApi(int httpCode) {
+    apiAcessivel = (httpCode > 0);
+}
+
+void http_definir_requisicoes_habilitadas(bool habilitadas) {
+    requisicoesHabilitadas = habilitadas;
+}
+
+bool http_api_esta_acessivel(void) {
+    return apiAcessivel;
+}
+
 // ============================================================================
 // FUNÇÃO AUXILIAR: http_obter_mac_address
 // Extrai o MAC físico da interface Wi-Fi e formata para C-string Hex de 12 caracteres.
@@ -48,6 +70,7 @@ void http_obter_mac_address(char *macBuffer) {
 // Executa a requisição POST /esp32/lockers para cadastrar o armário no backend.
 // ============================================================================
 bool http_registrar_provisionamento(void) {
+    if (!requisicoesHabilitadas) return false;
     // Garante que o Wi-Fi esteja ativamente conectado antes de iniciar a chamada HTTP
     if (WiFi.status() != WL_CONNECTED) {
         Serial.println(F("[HTTP] Erro: Wi-Fi desconectado. Falha ao registrar armário."));
@@ -80,6 +103,8 @@ bool http_registrar_provisionamento(void) {
 
     // Inicia a sessão HTTP conectando na URL montada
     http.begin(urlCompleta);
+    http.setConnectTimeout(HTTP_TIMEOUT_MS);
+    http.setTimeout(HTTP_TIMEOUT_MS);
     // Define o cabeçalho informando envio de payload no formato JSON
     http.addHeader("Content-Type", "application/json");
 
@@ -111,6 +136,7 @@ bool http_registrar_provisionamento(void) {
 
     // Dispara a requisição POST enviando o payload JSON serializado
     int httpCode = http.POST(jsonBuffer);
+    registrarRespostaApi(httpCode);
 
     // Variável indicativa de sucesso da operação
     bool sucesso = false;
@@ -156,7 +182,8 @@ bool http_registrar_provisionamento(void) {
 // FUNÇÃO: http_enviar_estado_heartbeat
 // Executa a requisição POST /esp32/lockers/{mac}/estado para sinal de vida e FSM.
 // ============================================================================
-bool http_enviar_estado_heartbeat(const char *estadoFsm) {
+bool http_enviar_estado_heartbeat(const char *estadoFsm, bool receberComando) {
+    if (!requisicoesHabilitadas) return false;
     // Checa conexão Wi-Fi
     if (WiFi.status() != WL_CONNECTED) return false;
 
@@ -174,6 +201,8 @@ bool http_enviar_estado_heartbeat(const char *estadoFsm) {
 
     // Inicia a sessão HTTP com a URL do estado
     http.begin(urlCompleta);
+    http.setConnectTimeout(HTTP_TIMEOUT_MS);
+    http.setTimeout(HTTP_TIMEOUT_MS);
     // Configura o cabeçalho do tipo de conteúdo JSON
     http.addHeader("Content-Type", "application/json");
 
@@ -194,6 +223,8 @@ bool http_enviar_estado_heartbeat(const char *estadoFsm) {
     docReq["trava_aberta"] = obterEstadoTrava();
     // Informa a FSM atual do firmware C++
     docReq["estado_maquina"] = estadoFsm;
+    // Campo obrigatório na API (sem ele a rota responde 422 e o estado não é gravado)
+    docReq["receber_comando"] = receberComando;
 
     // Buffer para serialização do JSON
     char jsonBuffer[256];
@@ -202,6 +233,7 @@ bool http_enviar_estado_heartbeat(const char *estadoFsm) {
 
     // Executa a requisição POST com o estado dos sensores
     int httpCode = http.POST(jsonBuffer);
+    registrarRespostaApi(httpCode);
 
     // Valida se a API respondeu com sucesso (HTTP 200 OK)
     bool sucesso = (httpCode == HTTP_CODE_OK);
@@ -222,6 +254,7 @@ bool http_enviar_estado_heartbeat(const char *estadoFsm) {
 // Executa GET /esp32/lockers/{mac}/comandos para verificar tarefas enfileiradas.
 // ============================================================================
 bool http_buscar_comando_pendente(int *comandoIdSaida, char *tipoComandoSaida, char *tagHexSaida) {
+    if (!requisicoesHabilitadas) return false;
     // Checa a conectividade de rede sem fio
     if (WiFi.status() != WL_CONNECTED) return false;
 
@@ -239,6 +272,8 @@ bool http_buscar_comando_pendente(int *comandoIdSaida, char *tipoComandoSaida, c
 
     // Inicia a comunicação HTTP com o backend
     http.begin(urlCompleta);
+    http.setConnectTimeout(HTTP_TIMEOUT_MS);
+    http.setTimeout(HTTP_TIMEOUT_MS);
 
     // Adiciona o cabeçalho Authorization Bearer se o token do ESP32 existir
     if (strlen(cfg->tokenEsp32) > 0) {
@@ -249,6 +284,7 @@ bool http_buscar_comando_pendente(int *comandoIdSaida, char *tipoComandoSaida, c
 
     // Realiza a requisição HTTP GET para consulta de pendências
     int httpCode = http.GET();
+    registrarRespostaApi(httpCode);
 
     // Flag indicativa de encontro de comando na fila
     bool comandoEncontrado = false;
@@ -308,6 +344,7 @@ bool http_buscar_comando_pendente(int *comandoIdSaida, char *tipoComandoSaida, c
 // Executa PATCH /esp32/comandos/{id}/em-execucao para atestar ingestão.
 // ============================================================================
 bool http_confirmar_comando_em_execucao(int comandoId, const char *tipoComando) {
+    if (!requisicoesHabilitadas) return false;
     // Checa estado da rede sem fio
     if (WiFi.status() != WL_CONNECTED) return false;
 
@@ -324,6 +361,8 @@ bool http_confirmar_comando_em_execucao(int comandoId, const char *tipoComando) 
 
     // Inicia a conexão na URL
     http.begin(urlCompleta);
+    http.setConnectTimeout(HTTP_TIMEOUT_MS);
+    http.setTimeout(HTTP_TIMEOUT_MS);
     // Configura o cabeçalho JSON
     http.addHeader("Content-Type", "application/json");
 
@@ -345,6 +384,7 @@ bool http_confirmar_comando_em_execucao(int comandoId, const char *tipoComando) 
 
     // Envia a requisição PATCH
     int httpCode = http.sendRequest("PATCH", (uint8_t*)jsonBuffer, strlen(jsonBuffer));
+    registrarRespostaApi(httpCode);
 
     // Valida o sucesso do retorno HTTP 200 OK
     bool sucesso = (httpCode == HTTP_CODE_OK);
@@ -359,6 +399,7 @@ bool http_confirmar_comando_em_execucao(int comandoId, const char *tipoComando) 
 // Executa PATCH /esp32/comandos/{id}/concluido para reportar o desfecho.
 // ============================================================================
 bool http_concluir_comando(int comandoId, const char *tipoComando, bool sucesso, const char *tagHex, const char *mensagemRetorno) {
+    if (!requisicoesHabilitadas) return false;
     // Verifica disponibilidade do canal Wi-Fi
     if (WiFi.status() != WL_CONNECTED) return false;
 
@@ -375,6 +416,8 @@ bool http_concluir_comando(int comandoId, const char *tipoComando, bool sucesso,
 
     // Inicia a comunicação HTTP
     http.begin(urlCompleta);
+    http.setConnectTimeout(HTTP_TIMEOUT_MS);
+    http.setTimeout(HTTP_TIMEOUT_MS);
     // Define o tipo de conteúdo como JSON
     http.addHeader("Content-Type", "application/json");
 
@@ -418,6 +461,7 @@ bool http_concluir_comando(int comandoId, const char *tipoComando, bool sucesso,
 
     // Dispara a requisição HTTP no verbo PATCH
     int httpCode = http.sendRequest("PATCH", (uint8_t*)jsonBuffer, strlen(jsonBuffer));
+    registrarRespostaApi(httpCode);
 
     // Valida se a resposta HTTP retornou 200 OK
     bool resultadoOk = (httpCode == HTTP_CODE_OK);
@@ -439,6 +483,7 @@ bool http_concluir_comando(int comandoId, const char *tipoComando, bool sucesso,
 // Executa POST /esp32/logs para registrar eventos de acesso local no backend.
 // ============================================================================
 bool http_enviar_log_presencial(const char *evento, const char *statusResultado, const char *tagHex) {
+    if (!requisicoesHabilitadas) return false;
     // Checa a conectividade de rede sem fio
     if (WiFi.status() != WL_CONNECTED) return false;
 
@@ -455,6 +500,8 @@ bool http_enviar_log_presencial(const char *evento, const char *statusResultado,
 
     // Inicia a sessão HTTP
     http.begin(urlCompleta);
+    http.setConnectTimeout(HTTP_TIMEOUT_MS);
+    http.setTimeout(HTTP_TIMEOUT_MS);
     // Configura o cabeçalho de Content-Type como JSON
     http.addHeader("Content-Type", "application/json");
 
@@ -487,6 +534,7 @@ bool http_enviar_log_presencial(const char *evento, const char *statusResultado,
 
     // Envia o log via requisição HTTP POST
     int httpCode = http.POST(jsonBuffer);
+    registrarRespostaApi(httpCode);
 
     // Considera sucesso códigos HTTP 201 Created ou 200 OK
     bool sucesso = (httpCode == HTTP_CODE_CREATED || httpCode == HTTP_CODE_OK);
@@ -501,6 +549,7 @@ bool http_enviar_log_presencial(const char *evento, const char *statusResultado,
 // Executa POST /esp32/lockers/{mac}/tags para cadastrar TAG local no servidor.
 // ============================================================================
 bool http_sincronizar_inclusao_local_tag(const char *tagHex) {
+    if (!requisicoesHabilitadas) return false;
     // Checa conexão Wi-Fi
     if (WiFi.status() != WL_CONNECTED || tagHex == NULL) return false;
 
@@ -517,6 +566,8 @@ bool http_sincronizar_inclusao_local_tag(const char *tagHex) {
 
     // Conecta na URL
     http.begin(urlCompleta);
+    http.setConnectTimeout(HTTP_TIMEOUT_MS);
+    http.setTimeout(HTTP_TIMEOUT_MS);
     http.addHeader("Content-Type", "application/json");
 
     // Adiciona o token Bearer
@@ -537,6 +588,7 @@ bool http_sincronizar_inclusao_local_tag(const char *tagHex) {
 
     // Executa a requisição POST
     int httpCode = http.POST(jsonBuffer);
+    registrarRespostaApi(httpCode);
 
     // Valida retornos 201 ou 200
     bool sucesso = (httpCode == HTTP_CODE_CREATED || httpCode == HTTP_CODE_OK);
@@ -551,6 +603,7 @@ bool http_sincronizar_inclusao_local_tag(const char *tagHex) {
 // Executa DELETE /esp32/lockers/{mac}/tags/{tag_uid} para remover no servidor.
 // ============================================================================
 bool http_sincronizar_exclusao_local_tag(const char *tagHex) {
+    if (!requisicoesHabilitadas) return false;
     // Checa a conectividade de rede
     if (WiFi.status() != WL_CONNECTED || tagHex == NULL) return false;
 
@@ -567,6 +620,8 @@ bool http_sincronizar_exclusao_local_tag(const char *tagHex) {
 
     // Inicia a comunicação na URL
     http.begin(urlCompleta);
+    http.setConnectTimeout(HTTP_TIMEOUT_MS);
+    http.setTimeout(HTTP_TIMEOUT_MS);
 
     // Insere o token Bearer no cabeçalho
     if (strlen(cfg->tokenEsp32) > 0) {
@@ -577,6 +632,7 @@ bool http_sincronizar_exclusao_local_tag(const char *tagHex) {
 
     // Dispara a requisição no verbo DELETE
     int httpCode = http.sendRequest("DELETE");
+    registrarRespostaApi(httpCode);
 
     // Considera sucesso a resposta HTTP 200 OK
     bool sucesso = (httpCode == HTTP_CODE_OK);
@@ -591,6 +647,7 @@ bool http_sincronizar_exclusao_local_tag(const char *tagHex) {
 // Executa DELETE /esp32/lockers/{mac_address} para desvincular o armário na API.
 // ============================================================================
 bool http_enviar_reset_fabrica(void) {
+    if (!requisicoesHabilitadas) return false;
     // Checa a conexão Wi-Fi
     if (WiFi.status() != WL_CONNECTED) return false;
 
@@ -607,6 +664,8 @@ bool http_enviar_reset_fabrica(void) {
 
     // Inicia a sessão HTTP
     http.begin(urlCompleta);
+    http.setConnectTimeout(HTTP_TIMEOUT_MS);
+    http.setTimeout(HTTP_TIMEOUT_MS);
 
     // Adiciona o token Bearer no cabeçalho se disponível
     if (strlen(cfg->tokenEsp32) > 0) {
@@ -617,9 +676,11 @@ bool http_enviar_reset_fabrica(void) {
 
     // Envia a requisição no verbo DELETE
     int httpCode = http.sendRequest("DELETE");
+    registrarRespostaApi(httpCode);
 
-    // Valida se a resposta retornou HTTP 200 OK
-    bool sucesso = (httpCode == HTTP_CODE_OK);
+    // Valida a resposta: 200 OK, ou 404 (a API já não tem este armário ativo,
+    // então o reset local também pode prosseguir)
+    bool sucesso = (httpCode == HTTP_CODE_OK || httpCode == HTTP_CODE_NOT_FOUND);
 
     if (sucesso) {
         Serial.println(F("[HTTP] Reset de fábrica confirmado no backend central!"));
@@ -628,4 +689,36 @@ bool http_enviar_reset_fabrica(void) {
     // Fecha a conexão HTTP
     http.end();
     return sucesso;
+}
+
+// ============================================================================
+// FUNÇÃO: http_verificar_saude
+// Executa GET /health (Diagnóstico & Saúde) para descobrir se a API está online.
+// ============================================================================
+bool http_verificar_saude(void) {
+    if (WiFi.status() != WL_CONNECTED) {
+        apiAcessivel = false;
+        return false;
+    }
+
+    const ConfigSistema *cfg = memoria_obter_config();
+    if (cfg == NULL || cfg->apiLink[0] == '\0') return false;
+
+    HTTPClient http;
+    char urlCompleta[256];
+    snprintf(urlCompleta, sizeof(urlCompleta), "%s/health", cfg->apiLink);
+
+    http.begin(urlCompleta);
+    http.setConnectTimeout(HTTP_TIMEOUT_MS);
+    http.setTimeout(HTTP_TIMEOUT_MS);
+    int httpCode = http.GET();
+    http.end();
+
+    // Só considera a API online com 200 (outro servidor no mesmo endereço não conta)
+    bool online = (httpCode == HTTP_CODE_OK);
+    apiAcessivel = online;
+
+    Serial.print(F("[HTTP] GET /health -> "));
+    Serial.println(httpCode);
+    return online;
 }
